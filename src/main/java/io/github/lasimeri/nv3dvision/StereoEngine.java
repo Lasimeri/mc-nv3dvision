@@ -344,6 +344,7 @@ public final class StereoEngine {
             double effSh = Math.min(cfg.activeShutterUs(vrr90), maxSh);
             NativeEmitter.configure(nativeHandle, targetDispHz, cfg.seqMode,
                     cfg.emitOverrideHz, cfg.pollSyncHz, cfg.activePhaseUs(vrr90), effSh);
+            NativeEmitter.setHwPoll(nativeHandle, cfg.hwControls);
             NativeEmitter.presenterSetFlags(nativeHandle, cfg.swapEyes, cfg.calCard,
                     cfg.colMode, cfg.depthView, cfg.activeXtalk(vrr90));
         }

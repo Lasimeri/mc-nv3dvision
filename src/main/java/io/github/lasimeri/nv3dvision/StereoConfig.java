@@ -24,7 +24,7 @@ public final class StereoConfig {
     private static final Logger LOG = LoggerFactory.getLogger("nv3dvision");
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
 
-    public int schemaVersion = 8;
+    public int schemaVersion = 9;
     public boolean enabled = true;
     public double targetGameFps = 30.0;
     public int seqMode = NativeEmitter.SEQ_ALT;
@@ -51,7 +51,7 @@ public final class StereoConfig {
     public boolean depthSync = true;                 /* Atomic per-eye hardware depth buffer capture + Iris temporal isolation */
     public boolean depthView = false;                /* Visual per-eye hardware depth-buffer inspection (/stereo3d depth) */
     public boolean crosshair3d = true;               /* BPG-05394 Laser-Sight 3D depth crosshair */
-    public boolean hwControls = true;                /* Poll physical pyramid button & rear depth wheel */
+    public boolean hwControls = false;               /* Opt-in pyramid button/wheel poll (/stereo3d hw-controls) */
     public boolean hudOverlay = true;
     public boolean calCard = false;
 
@@ -175,7 +175,8 @@ public final class StereoConfig {
                         cfg.colMode = NativeEmitter.COL_SHUT_1PX;
                         migrated = true;
                     }
-                    if (cfg.schemaVersion < 8) {
+                    if (cfg.schemaVersion < 9) {
+                        cfg.enabled = true;
                         cfg.seqMode = NativeEmitter.SEQ_ALT;
                         cfg.vrrSyncHz = 120.0;
                         cfg.vrrForce = false;
@@ -188,10 +189,13 @@ public final class StereoConfig {
                         cfg.shutterUs90 = 2800.0;
                         cfg.xtalk90 = 0.00f;
                         cfg.colMode = NativeEmitter.COL_SHUT_1PX;
+                        cfg.ipdBlocks = 0.16f;
+                        cfg.convergenceBlocks = 2.0f;
                         cfg.swapEyes = true;
                         cfg.depthSync = true;
                         cfg.depthView = false;
-                        cfg.schemaVersion = 8;
+                        cfg.hwControls = false;
+                        cfg.schemaVersion = 9;
                         migrated = true;
                     }
                     cfg.clamp();

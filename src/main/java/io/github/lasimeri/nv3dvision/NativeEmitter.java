@@ -160,6 +160,10 @@ public final class NativeEmitter {
         return nSetEnabled(handle, on);
     }
 
+    public static void setHwPoll(long handle, boolean on) {
+        if (loaded && handle != 0L) nSetHwPoll(handle, on);
+    }
+
     public static long predictSlotPacked(long handle, long tNowNs) {
         if (!loaded) {
             long k = tNowNs / 11_111_111L;
@@ -215,6 +219,7 @@ public final class NativeEmitter {
                                          double phaseUs, double shutterUs);
     private static native void nReacquire(long ptr);
     private static native int nSetEnabled(long ptr, boolean on);
+    private static native void nSetHwPoll(long ptr, boolean on);
     private static native long nPredictSlotPacked(long ptr, long tNowNs);
     private static native void nVblankHint(long ptr, long tSwapNs, long slotK);
     private static native void nPollInput(long ptr, int[] out3);

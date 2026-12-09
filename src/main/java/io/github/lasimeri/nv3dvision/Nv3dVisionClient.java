@@ -73,7 +73,7 @@ public final class Nv3dVisionClient implements ClientModInitializer {
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
                 registerCommands(dispatcher));
 
-        LOG.info("[nv3dvision] Initialized v5.0.0 (exact 120.00 Hz = 60.00 Hz/eye, decimated 60 Hz USB 0xAA sync [30-60 Hz poll_div>=2], swapped R/L, per-eye hardware depth & Iris temporal sync, Col-Shut1px xt=0%)");
+        LOG.info("[nv3dvision] Initialized v5.0.1 (exact 120.00 Hz = 60.00 Hz/eye, decimated 60 Hz USB 0xAA sync [30-60 Hz poll_div>=2], swapped R/L, per-eye hardware depth & Iris temporal sync, Col-Shut1px xt=0%, hwControls=opt-in)");
     }
 
     private static void onClientTick(Minecraft mc) {
@@ -237,6 +237,14 @@ public final class Nv3dVisionClient implements ClientModInitializer {
                     eng.markConfigDirtyAndSave();
                     ctx.getSource().sendFeedback(Component.literal("[NV3D] Per-Eye Hardware Depth Sync: "
                             + (eng.config().depthSync ? "ON" : "OFF")));
+                    return 1;
+                }))
+                .then(ClientCommands.literal("hw-controls").executes(ctx -> {
+                    StereoEngine eng = StereoEngine.get();
+                    eng.config().hwControls = !eng.config().hwControls;
+                    eng.markConfigDirtyAndSave();
+                    ctx.getSource().sendFeedback(Component.literal("[NV3D] Physical Pyramid Button/Wheel Poll: "
+                            + (eng.config().hwControls ? "ON" : "OFF")));
                     return 1;
                 }))
                 .then(ClientCommands.literal("vrr")
@@ -515,7 +523,7 @@ public final class Nv3dVisionClient implements ClientModInitializer {
         boolean vrr90 = eng.isVrrLowRateProfile();
         double ehz = eng.statEmitHz();
         src.sendFeedback(Component.literal(String.format(
-                "[NV3D v5.0] %s [%s] (%s xt=%.0f%%) | Game %.2f/%.0f FPS | Pres %.2f Hz (max %.1fms) | PLL %.2f Hz | IR %.2f Hz (%.2f/e) Poll %.1fHz (d%d) [%s%s%s] | USB %.1fus (sent %.0f err %.0f rea %.0f jit %.1fus) | DepthSync=%s Sep=%.2f%% IPD=%.3f Conv=%.1f Ph=%.0f Sh=%.0f %s 3DX=%s Hand3D=%s",
+                "[NV3D v5.0.1] %s [%s] (%s xt=%.0f%%) | Game %.2f/%.0f FPS | Pres %.2f Hz (max %.1fms) | PLL %.2f Hz | IR %.2f Hz (%.2f/e) Poll %.1fHz (d%d) [%s%s%s] | USB %.1fus (sent %.0f err %.0f rea %.0f jit %.1fus) | DepthSync=%s Sep=%.2f%% IPD=%.3f Conv=%.1f Ph=%.0f Sh=%.0f %s 3DX=%s Hand3D=%s",
                 cfg.enabled ? (eng.isDecoupledAttached() ? "DECOUPLED" : "FALLBACK") : "OFF",
                 eng.vrrBadge(),
                 cfg.colModeName(), cfg.activeXtalk(vrr90) * 100.0f,

@@ -573,6 +573,7 @@ typedef struct nv3d_ctx {
 	int harmonic_lock;
 	int p1431_in_spec;
 	int hw_poll_ok;
+	int want_hw_poll;      /* 0 = disabled (default, prevents phantom button/wheel off-toggles), 1 = opt-in */
 
 	/* Physical pyramid hardware inputs */
 	int32_t acc_wheel;
@@ -877,6 +878,18 @@ static int hw_apply_timing(nv3d_ctx *nv, double emit_hz, double phase_us, double
 	return 0;
 }
 
+static void flush_hardware_controls(libusb_device_handle *dev)
+{
+	uint8_t cmd[4] = { (uint8_t)(NVST_CMD_RD | NVST_CMD_CLR), 0x18, 0x03, 0x00 };
+	uint8_t rsp[7];
+	for (int i = 0; i < 2; i++) {
+		if (bulk_out(dev, NVST_EP_CMD, cmd, sizeof cmd, 10) != 0 ||
+		    bulk_in(dev, NVST_EP_READ, rsp, sizeof rsp, 10) != 0) {
+			break;
+		}
+	}
+}
+
 static void poll_hardware_controls(nv3d_ctx *nv)
 {
 	uint8_t cmd[4] = { (uint8_t)(NVST_CMD_RD | NVST_CMD_CLR), 0x18, 0x03, 0x00 };
@@ -884,6 +897,10 @@ static void poll_hardware_controls(nv3d_ctx *nv)
 	if (bulk_out(nv->dev, NVST_EP_CMD, cmd, sizeof cmd, 4) != 0 ||
 	    bulk_in(nv->dev, NVST_EP_READ, rsp, sizeof rsp, 4) != 0) {
 		nv->hw_poll_ok = 0;
+		return;
+	}
+	/* Strictly validate FX2LP echo header (offset 0x18, length 0x03) before consuming input bytes */
+	if (rsp[0] != 0x18u || rsp[1] != 0x03u) {
 		return;
 	}
 	int8_t dwheel = (int8_t)rsp[4];
@@ -954,7 +971,7 @@ static void *nv3d_pacer(void *arg)
 			wt.tv_nsec += 100000000L;
 			if (wt.tv_nsec >= 1000000000L) { wt.tv_sec++; wt.tv_nsec -= 1000000000L; }
 			pthread_cond_timedwait(&nv->cv, &nv->mtx, &wt);
-			if (!nv->die && !nv->want_enabled && nv->hw_poll_ok) {
+			if (!nv->die && !nv->want_enabled && nv->hw_poll_ok && nv->want_hw_poll) {
 				pthread_mutex_unlock(&nv->mtx);
 				poll_hardware_controls(nv);
 				pthread_mutex_lock(&nv->mtx);
@@ -1095,7 +1112,7 @@ static void *nv3d_pacer(void *arg)
 		}
 
 		t_now = now_us();
-		if (nv->hw_poll_ok && (t_now - last_hw_poll_us) >= 100000.0 && (deadline - t_now) > 4500.0) {
+		if (nv->hw_poll_ok && nv->want_hw_poll && (t_now - last_hw_poll_us) >= 100000.0 && (deadline - t_now) > 4500.0) {
 			last_hw_poll_us = t_now;
 			poll_hardware_controls(nv);
 		}
@@ -1489,6 +1506,10 @@ nv3d_ctx *nv3d_open(const char *fw_path)
 				nv->ctx = ctx;
 				nv->dev = h;
 				nv->hw_poll_ok = (neps >= 4) ? 1 : 0;
+				nv->want_hw_poll = 0;
+				if (nv->hw_poll_ok) {
+					flush_hardware_controls(h);
+				}
 				if (pthread_create(&nv->thr, NULL, nv3d_pacer, nv) == 0) {
 					nv->thr_started = 1;
 				} else {
@@ -1897,6 +1918,17 @@ void nv3d_reacquire(nv3d_ctx *nv)
 	pthread_mutex_unlock(&nv->mtx);
 }
 
+void nv3d_set_hw_poll(nv3d_ctx *nv, int on)
+{
+	if (!nv) return;
+	pthread_mutex_lock(&nv->mtx);
+	nv->want_hw_poll = on ? 1 : 0;
+	nv->acc_wheel = 0;
+	nv->acc_pressed_wheel = 0;
+	nv->acc_button_presses = 0;
+	pthread_mutex_unlock(&nv->mtx);
+}
+
 int nv3d_set_enabled(nv3d_ctx *nv, int on)
 {
 	if (!nv) return -1;
@@ -2245,6 +2277,13 @@ JNIEXPORT void JNICALL Java_io_github_lasimeri_nv3dvision_NativeEmitter_nReacqui
 {
 	(void)env; (void)cls;
 	nv3d_reacquire((nv3d_ctx *)(intptr_t)ptr);
+}
+
+JNIEXPORT void JNICALL Java_io_github_lasimeri_nv3dvision_NativeEmitter_nSetHwPoll(
+	JNIEnv *env, jclass cls, jlong ptr, jboolean on)
+{
+	(void)env; (void)cls;
+	nv3d_set_hw_poll((nv3d_ctx *)(intptr_t)ptr, on ? 1 : 0);
 }
 
 JNIEXPORT jint JNICALL Java_io_github_lasimeri_nv3dvision_NativeEmitter_nSetEnabled(
