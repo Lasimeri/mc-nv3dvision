@@ -189,6 +189,10 @@ public final class NativeEmitter {
         return nMaxShutterUs(dispHz, seq, emitOverrideHz);
     }
 
+    public static void waitPairBoundary(long handle, int pairDiv) {
+        if (loaded && handle != 0L) nWaitPairBoundary(handle, pairDiv);
+    }
+
     public static void close(long handle) {
         if (loaded && handle != 0L) nClose(handle);
     }
@@ -217,6 +221,7 @@ public final class NativeEmitter {
     private static native void nPollInput(long ptr, int[] out3);
     private static native void nStats(long ptr, double[] out20);
     private static native double nMaxShutterUs(double dispHz, int seq, double emitOverrideHz);
+    private static native void nWaitPairBoundary(long ptr, int pairDiv);
     private static native void nClose(long ptr);
     private static native long nMonoNs();
 }

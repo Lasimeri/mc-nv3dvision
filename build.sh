@@ -24,7 +24,7 @@ DEPS="$BUILD/deps"
 CLASSES="$BUILD/classes"
 NATIVE_OUT="$CLASSES/assets/nv3dvision/native"
 DIST="$ROOT/dist"
-OUT_JAR="$DIST/nv3dvision-4.5.3+mc26.3.jar"
+OUT_JAR="$DIST/nv3dvision-4.5.4+mc26.3.jar"
 
 mkdir -p "$DEPS" "$CLASSES" "$DIST"
 

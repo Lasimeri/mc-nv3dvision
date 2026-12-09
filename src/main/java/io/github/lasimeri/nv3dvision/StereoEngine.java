@@ -428,25 +428,39 @@ public final class StereoEngine {
         if (!cfg.enabled || !shouldPaceAfterFrame) return;
         shouldPaceAfterFrame = false;
 
-        long pairPeriodNs = Math.round(1_000_000_000.0 / cfg.targetGameFps);
-        long nowNs = NativeEmitter.monoNs();
+        /* Lockstep Thread 1 stereo-pair cadence to Thread 2's Left-eye hardware VBlank epoch
+         * whenever targetGameFps divides (dispHz / 2) cleanly (e.g. 60 FPS on 120 Hz -> div 1,
+         * 30 FPS on 120 Hz -> div 2), eliminating wall-clock vs monitor-crystal beat drift! */
+        double pairHz = statDispPllHz() * 0.5;
+        int lockDiv = (pairHz >= 25.0) ? Math.max(1, (int) Math.round(pairHz / cfg.targetGameFps)) : 0;
+        boolean useVblankLockstep = decoupledAttached && nativeHandle != 0L
+                && lockDiv >= 1 && lockDiv <= 4
+                && Math.abs((pairHz / lockDiv) - cfg.targetGameFps) <= 1.5;
 
-        if (nextPairDeadlineNs == 0L) {
-            nextPairDeadlineNs = nowNs + pairPeriodNs;
+        if (useVblankLockstep) {
+            NativeEmitter.waitPairBoundary(nativeHandle, lockDiv);
+            nextPairDeadlineNs = 0L;
         } else {
-            nextPairDeadlineNs += pairPeriodNs;
-            if (nowNs - nextPairDeadlineNs > 2L * pairPeriodNs) {
-                nextPairDeadlineNs = nowNs + pairPeriodNs;
-            }
-        }
+            long pairPeriodNs = Math.round(1_000_000_000.0 / cfg.targetGameFps);
+            long nowNs = NativeEmitter.monoNs();
 
-        long rem = nextPairDeadlineNs - NativeEmitter.monoNs();
-        while (rem > 500_000L) {
-            LockSupport.parkNanos(rem - 400_000L);
-            rem = nextPairDeadlineNs - NativeEmitter.monoNs();
-        }
-        while (NativeEmitter.monoNs() < nextPairDeadlineNs) {
-            Thread.onSpinWait();
+            if (nextPairDeadlineNs == 0L) {
+                nextPairDeadlineNs = nowNs + pairPeriodNs;
+            } else {
+                nextPairDeadlineNs += pairPeriodNs;
+                if (nowNs - nextPairDeadlineNs > 2L * pairPeriodNs) {
+                    nextPairDeadlineNs = nowNs + pairPeriodNs;
+                }
+            }
+
+            long rem = nextPairDeadlineNs - NativeEmitter.monoNs();
+            while (rem > 500_000L) {
+                LockSupport.parkNanos(rem - 400_000L);
+                rem = nextPairDeadlineNs - NativeEmitter.monoNs();
+            }
+            while (NativeEmitter.monoNs() < nextPairDeadlineNs) {
+                Thread.onSpinWait();
+            }
         }
 
         long afterNs = NativeEmitter.monoNs();

@@ -541,6 +541,18 @@ typedef struct nv3d_ctx {
 	int64_t ov_k;
 	double ov_t0_us;
 
+	/* Hardware VBlank -> USB IR 1:1 Lockstep mailbox (signaled by Thread 2 on eglSwapBuffers) */
+	int lockstep_pending;
+	int64_t lockstep_k;
+	int lockstep_eye;
+	double lockstep_t_us;
+
+	/* Left-eye VBlank pair boundary mailbox (locks Thread 1 60/30 FPS stereo pairs to Thread 2) */
+	pthread_mutex_t pair_mtx;
+	pthread_cond_t pair_cv;
+	uint64_t pair_epoch;
+	uint64_t pair_last_seen;
+
 	/* Emitter telemetry */
 	uint64_t sent;
 	uint64_t errs;
@@ -989,24 +1001,55 @@ static void *nv3d_pacer(void *arg)
 		}
 
 		double deadline;
+		double t_vblank_us = 0.0;
 		int logical_right;
+		int is_lockstep = 0;
 		int64_t div = (int64_t)sd->div;
 		if (!use_override) {
-			t_now = now_us();
-			int64_t toff = (int64_t)sd->trig_off;
-			if (!pacing || ((next_k - toff) % div) != 0) {
-				int64_t cur_k = k_ref + (int64_t)floor((t_now - t_ref) / disp_p);
-				next_k = (floor_div_i64(cur_k - toff, div) + 1) * div + toff;
-				pacing = 1;
+			/* 1:1 Hardware VBlank Lockstep when decoupled presenter is attached:
+			 * Thread 2 wakes us immediately on eglSwapBuffers() with exact (slot_k, eye, t_swap_us). */
+			pthread_mutex_lock(&nv->mtx);
+			int attached = nv->pres_attached;
+			if (attached) {
+				while (!nv->die && nv->want_enabled && nv->pres_attached && !nv->lockstep_pending && !nv->cfg_dirty) {
+					struct timespec wt;
+					clock_gettime(CLOCK_REALTIME, &wt);
+					wt.tv_nsec += 25000000L; /* 25 ms watchdog wakeup */
+					if (wt.tv_nsec >= 1000000000L) { wt.tv_sec++; wt.tv_nsec -= 1000000000L; }
+					pthread_cond_timedwait(&nv->cv, &nv->mtx, &wt);
+				}
+				if (nv->lockstep_pending) {
+					next_k = nv->lockstep_k;
+					logical_right = nv->lockstep_eye & 1;
+					t_vblank_us = nv->lockstep_t_us;
+					nv->lockstep_pending = 0;
+					is_lockstep = 1;
+				}
 			}
-			deadline = t_ref + (double)(next_k - k_ref) * disp_p;
-			if (deadline < t_now - 1.5 * disp_p || deadline > t_now + 3.0 * (double)div * disp_p) {
-				int64_t cur_k = k_ref + (int64_t)floor((t_now - t_ref) / disp_p);
-				next_k = (floor_div_i64(cur_k - toff, div) + 1) * div + toff;
+			pthread_mutex_unlock(&nv->mtx);
+
+			if (attached && !is_lockstep) {
+				continue;
+			}
+			if (!is_lockstep) {
+				t_now = now_us();
+				int64_t toff = (int64_t)sd->trig_off;
+				if (!pacing || ((next_k - toff) % div) != 0) {
+					int64_t cur_k = k_ref + (int64_t)floor((t_now - t_ref) / disp_p);
+					next_k = (floor_div_i64(cur_k - toff, div) + 1) * div + toff;
+					pacing = 1;
+				}
 				deadline = t_ref + (double)(next_k - k_ref) * disp_p;
+				if (deadline < t_now - 1.5 * disp_p || deadline > t_now + 3.0 * (double)div * disp_p) {
+					int64_t cur_k = k_ref + (int64_t)floor((t_now - t_ref) / disp_p);
+					next_k = (floor_div_i64(cur_k - toff, div) + 1) * div + toff;
+					deadline = t_ref + (double)(next_k - k_ref) * disp_p;
+				}
+				unsigned slot = (unsigned)next_k & (unsigned)(sd->cycle - 1u);
+				logical_right = (int)((sd->eye_mask >> slot) & 1u);
+			} else {
+				deadline = t_vblank_us;
 			}
-			unsigned slot = (unsigned)next_k & (unsigned)(sd->cycle - 1u);
-			logical_right = (int)((sd->eye_mask >> slot) & 1u);
 		} else {
 			double ep = 1e6 / eff_emit_hz;
 			t_now = now_us();
@@ -1027,13 +1070,14 @@ static void *nv3d_pacer(void *arg)
 			logical_right = (int)(ok & 1LL);
 		}
 
-		t_now = now_us();
-		if (nv->hw_poll_ok && nv->want_hw_poll && (t_now - last_hw_poll_us) >= 100000.0 && (deadline - t_now) > 4500.0) {
-			last_hw_poll_us = t_now;
-			poll_hardware_controls(nv);
+		if (!is_lockstep) {
+			t_now = now_us();
+			if (nv->hw_poll_ok && nv->want_hw_poll && (t_now - last_hw_poll_us) >= 100000.0 && (deadline - t_now) > 4500.0) {
+				last_hw_poll_us = t_now;
+				poll_hardware_controls(nv);
+			}
+			sleep_until_us(deadline, 2000.0);
 		}
-
-		sleep_until_us(deadline, 2000.0);
 
 		pthread_mutex_lock(&nv->mtx);
 		int go = !nv->die && nv->want_enabled && nv->hw_enabled && (nv->hw_seq == seq);
@@ -1048,7 +1092,7 @@ static void *nv3d_pacer(void *arg)
 			pthread_mutex_lock(&nv->mtx);
 			nv->reacquire_req = 1;
 			pthread_mutex_unlock(&nv->mtx);
-			if (!use_override) next_k += div;
+			if (!use_override && !is_lockstep) next_k += div;
 			continue;
 		}
 		if (!use_override) {
@@ -1061,7 +1105,10 @@ static void *nv3d_pacer(void *arg)
 		}
 
 		int phys_right = logical_right ^ pflip;
-		uint32_t r = nv_timer(bound, 12.0);
+		/* In lockstep mode, subtract exact VBlank->USB wakeup elapsed time from boundary countdown */
+		double r_us = is_lockstep ? (bound - (jitter > 0.0 ? jitter : 0.0)) : bound;
+		if (r_us < 200.0) r_us = 200.0;
+		uint32_t r = nv_timer(r_us, 12.0);
 		uint8_t pkt[8] = {
 			NVST_CMD_EYE,
 			(uint8_t)(0xFFu - (uint8_t)phys_right),
@@ -1085,7 +1132,7 @@ static void *nv3d_pacer(void *arg)
 			nv->reacquire_req = 1;
 		}
 		pthread_mutex_unlock(&nv->mtx);
-		if (!use_override) next_k += div;
+		if (!use_override && !is_lockstep) next_k += div;
 	}
 
 	if (nv->hw_enabled) {
@@ -1293,6 +1340,33 @@ static void *nv3d_present_thread(void *arg)
 		int64_t t_swap = now_ns();
 		nv3d_vblank_hint(nv, t_swap, slot_k);
 
+		/* 1:1 VBlank Lockstep dispatch to Thread 3 (USB IR) & Thread 1 (Game stereo pair) */
+		{
+			double ts_us = (double)t_swap * 1e-3;
+			pthread_mutex_lock(&nv->mtx);
+			double dhz = nv->disp_period_us > 100.0 ? (1e6 / nv->disp_period_us) : nv->req_disp_hz;
+			int seq = resolve_seq(nv->req_seq, dhz);
+			const seq_desc *sd = &SEQ_TAB[seq];
+			int64_t div = (int64_t)sd->div;
+			int64_t toff = (int64_t)sd->trig_off;
+			if (((slot_k - toff) % div) == 0) {
+				unsigned sl = (unsigned)slot_k & (unsigned)(sd->cycle - 1u);
+				nv->lockstep_k = slot_k;
+				nv->lockstep_eye = (int)((sd->eye_mask >> sl) & 1u);
+				nv->lockstep_t_us = ts_us;
+				nv->lockstep_pending = 1;
+				pthread_cond_signal(&nv->cv);
+			}
+			pthread_mutex_unlock(&nv->mtx);
+
+			if (eye == 0 && !is_black) {
+				pthread_mutex_lock(&nv->pair_mtx);
+				nv->pair_epoch++;
+				pthread_cond_broadcast(&nv->pair_cv);
+				pthread_mutex_unlock(&nv->pair_mtx);
+			}
+		}
+
 		/* Evaluate VRR probe over 18 post-warmup swaps (~200 ms): detect KWin windowed quantization! */
 		if (vrr_state == NV3D_VRR_PROBING && !vrr_force && vrr_hz >= 30.0) {
 			double ts_us = (double)t_swap * 1e-3;
@@ -1353,6 +1427,8 @@ nv3d_ctx *nv3d_open(const char *fw_path)
 	pthread_mutex_init(&nv->mtx, NULL);
 	pthread_cond_init(&nv->cv, NULL);
 	pthread_mutex_init(&nv->pres_mtx, NULL);
+	pthread_mutex_init(&nv->pair_mtx, NULL);
+	pthread_cond_init(&nv->pair_cv, NULL);
 	nv->req_seq = NV3D_SEQ_ALT;
 	nv->req_disp_hz = 120.0;
 	nv->req_emit_override_hz = 0.0;
@@ -1709,6 +1785,16 @@ void nv3d_presenter_detach(nv3d_ctx *nv)
 	pthread_mutex_unlock(&nv->pres_mtx);
 	pthread_join(nv->pres_thr, NULL);
 
+	pthread_mutex_lock(&nv->pair_mtx);
+	nv->pair_epoch++;
+	pthread_cond_broadcast(&nv->pair_cv);
+	pthread_mutex_unlock(&nv->pair_mtx);
+
+	pthread_mutex_lock(&nv->mtx);
+	nv->lockstep_pending = 0;
+	pthread_cond_signal(&nv->cv);
+	pthread_mutex_unlock(&nv->mtx);
+
 	if (nv->pub_fence) {
 		p_glDeleteSync(nv->pub_fence);
 		nv->pub_fence = NULL;
@@ -1998,6 +2084,31 @@ double nv3d_max_shutter_us(double disp_hz, int seq, double emit_override_hz)
 	return m > NV_MIN_SHUTTER_US ? m : NV_MIN_SHUTTER_US;
 }
 
+void nv3d_wait_pair_boundary(nv3d_ctx *nv, int pair_div)
+{
+	if (!nv || !nv->pres_attached) return;
+	if (pair_div < 1) pair_div = 1;
+	if (pair_div > 8) pair_div = 8;
+
+	pthread_mutex_lock(&nv->pair_mtx);
+	uint64_t cur = nv->pair_epoch;
+	uint64_t target = nv->pair_last_seen + (uint64_t)pair_div;
+	if (target <= cur || target > cur + (uint64_t)pair_div + 2u) {
+		target = cur + (uint64_t)pair_div;
+	}
+	struct timespec wt;
+	clock_gettime(CLOCK_REALTIME, &wt);
+	wt.tv_nsec += 50000000L; /* 50 ms hard upper bound so render thread never stalls */
+	if (wt.tv_nsec >= 1000000000L) { wt.tv_sec++; wt.tv_nsec -= 1000000000L; }
+	while (nv->pair_epoch < target && nv->pres_attached && !nv->pres_stop) {
+		if (pthread_cond_timedwait(&nv->pair_cv, &nv->pair_mtx, &wt) != 0) {
+			break;
+		}
+	}
+	nv->pair_last_seen = nv->pair_epoch;
+	pthread_mutex_unlock(&nv->pair_mtx);
+}
+
 void nv3d_close(nv3d_ctx *nv)
 {
 	if (!nv) return;
@@ -2012,6 +2123,8 @@ void nv3d_close(nv3d_ctx *nv)
 		pthread_mutex_unlock(&nv->mtx);
 		pthread_join(nv->thr, NULL);
 	}
+	pthread_mutex_destroy(&nv->pair_mtx);
+	pthread_cond_destroy(&nv->pair_cv);
 	pthread_mutex_destroy(&nv->pres_mtx);
 	pthread_mutex_destroy(&nv->mtx);
 	pthread_cond_destroy(&nv->cv);
@@ -2158,6 +2271,13 @@ JNIEXPORT jdouble JNICALL Java_io_github_lasimeri_nv3dvision_NativeEmitter_nMaxS
 {
 	(void)env; (void)cls;
 	return (jdouble)nv3d_max_shutter_us(disp_hz, seq, emit_override_hz);
+}
+
+JNIEXPORT void JNICALL Java_io_github_lasimeri_nv3dvision_NativeEmitter_nWaitPairBoundary(
+	JNIEnv *env, jclass cls, jlong ptr, jint pairDiv)
+{
+	(void)env; (void)cls;
+	nv3d_wait_pair_boundary((nv3d_ctx *)(intptr_t)ptr, (int)pairDiv);
 }
 
 JNIEXPORT void JNICALL Java_io_github_lasimeri_nv3dvision_NativeEmitter_nClose(
