@@ -24,12 +24,12 @@ public final class StereoConfig {
     private static final Logger LOG = LoggerFactory.getLogger("nv3dvision");
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
 
-    public int schemaVersion = 8;
+    public int schemaVersion = 9;
     public boolean enabled = true;
     public double targetGameFps = 30.0;
     public int seqMode = NativeEmitter.SEQ_ALT;
     public double emitOverrideHz = 0.0;              /* 0 = VRR/VSync harmonic, or 30.0..180.0 explicit */
-    public double vrrSyncHz = 60.0;                  /* 60.00 Hz VRR Alt = exact 30.00 Hz/eye (matches 30.00 FPS/eye in-game) */
+    public double vrrSyncHz = 90.0;                  /* 90.00 Hz VRR Alt (45.00 Hz/eye: lowest rate P1431 locks, >=85Hz floor) */
     public boolean vrrForce = false;                 /* true = skip windowed quantization fallback */
     public int colMode = NativeEmitter.COL_SHUT_1PX; /* 0=Col-Shut1px, 1=Col-Shut2px, 2=Full-Shut */
 
@@ -48,7 +48,7 @@ public final class StereoConfig {
     public boolean handStereo = true;                /* NVISION08 volumetric first-person hand depth */
     public boolean swapEyes = true;                  /* Default swapped eyes (R/L) */
     public boolean crosshair3d = true;               /* BPG-05394 Laser-Sight 3D depth crosshair */
-    public boolean hwControls = true;                /* Poll physical pyramid button & rear depth wheel */
+    public boolean hwControls = false;               /* Disabled by default to prevent phantom IPD/off drift */
     public boolean hudOverlay = true;
     public boolean calCard = false;
 
@@ -166,9 +166,10 @@ public final class StereoConfig {
                         cfg.colMode = NativeEmitter.COL_SHUT_1PX;
                         migrated = true;
                     }
-                    if (cfg.schemaVersion < 8) {
+                    if (cfg.schemaVersion < 9) {
+                        cfg.enabled = true;
                         cfg.seqMode = NativeEmitter.SEQ_ALT;
-                        cfg.vrrSyncHz = 60.0;
+                        cfg.vrrSyncHz = 90.0;
                         cfg.vrrForce = false;
                         cfg.emitOverrideHz = 0.0;
                         cfg.phaseUs90 = 14250.0;
@@ -177,8 +178,11 @@ public final class StereoConfig {
                         cfg.xtalk = 0.00f;
                         cfg.shutterUs = 1600.0;
                         cfg.colMode = NativeEmitter.COL_SHUT_1PX;
+                        cfg.ipdBlocks = 0.16f;
+                        cfg.convergenceBlocks = 2.0f;
                         cfg.swapEyes = true;
-                        cfg.schemaVersion = 8;
+                        cfg.hwControls = false;
+                        cfg.schemaVersion = 9;
                         migrated = true;
                     }
                     cfg.clamp();

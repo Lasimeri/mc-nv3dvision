@@ -513,6 +513,7 @@ typedef struct nv3d_ctx {
 	int harmonic_lock;
 	int p1431_in_spec;
 	int hw_poll_ok;
+	int want_hw_poll;
 
 	/* Physical pyramid hardware inputs */
 	int32_t acc_wheel;
@@ -813,6 +814,18 @@ static int hw_apply_timing(nv3d_ctx *nv, double emit_hz, double phase_us, double
 	return 0;
 }
 
+static void flush_hardware_controls(libusb_device_handle *dev)
+{
+	uint8_t cmd[4] = { (uint8_t)(NVST_CMD_RD | NVST_CMD_CLR), 0x18, 0x03, 0x00 };
+	uint8_t rsp[7];
+	for (int i = 0; i < 2; i++) {
+		if (bulk_out(dev, NVST_EP_CMD, cmd, sizeof cmd, 10) != 0 ||
+		    bulk_in(dev, NVST_EP_READ, rsp, sizeof rsp, 10) != 0) {
+			break;
+		}
+	}
+}
+
 static void poll_hardware_controls(nv3d_ctx *nv)
 {
 	uint8_t cmd[4] = { (uint8_t)(NVST_CMD_RD | NVST_CMD_CLR), 0x18, 0x03, 0x00 };
@@ -820,6 +833,9 @@ static void poll_hardware_controls(nv3d_ctx *nv)
 	if (bulk_out(nv->dev, NVST_EP_CMD, cmd, sizeof cmd, 4) != 0 ||
 	    bulk_in(nv->dev, NVST_EP_READ, rsp, sizeof rsp, 4) != 0) {
 		nv->hw_poll_ok = 0;
+		return;
+	}
+	if (rsp[0] != 0x18u || rsp[1] != 0x03u) {
 		return;
 	}
 	int8_t dwheel = (int8_t)rsp[4];
@@ -889,7 +905,7 @@ static void *nv3d_pacer(void *arg)
 			wt.tv_nsec += 100000000L;
 			if (wt.tv_nsec >= 1000000000L) { wt.tv_sec++; wt.tv_nsec -= 1000000000L; }
 			pthread_cond_timedwait(&nv->cv, &nv->mtx, &wt);
-			if (!nv->die && !nv->want_enabled && nv->hw_poll_ok) {
+			if (!nv->die && !nv->want_enabled && nv->hw_poll_ok && nv->want_hw_poll) {
 				pthread_mutex_unlock(&nv->mtx);
 				poll_hardware_controls(nv);
 				pthread_mutex_lock(&nv->mtx);
@@ -1012,7 +1028,7 @@ static void *nv3d_pacer(void *arg)
 		}
 
 		t_now = now_us();
-		if (nv->hw_poll_ok && (t_now - last_hw_poll_us) >= 100000.0 && (deadline - t_now) > 4500.0) {
+		if (nv->hw_poll_ok && nv->want_hw_poll && (t_now - last_hw_poll_us) >= 100000.0 && (deadline - t_now) > 4500.0) {
 			last_hw_poll_us = t_now;
 			poll_hardware_controls(nv);
 		}
@@ -1338,11 +1354,11 @@ nv3d_ctx *nv3d_open(const char *fw_path)
 	pthread_cond_init(&nv->cv, NULL);
 	pthread_mutex_init(&nv->pres_mtx, NULL);
 	nv->req_seq = NV3D_SEQ_ALT;
-	nv->req_disp_hz = 60.0;
+	nv->req_disp_hz = 90.0;
 	nv->req_emit_override_hz = 0.0;
 	nv->req_phase_us = 14250.0;
 	nv->req_shutter_us = 2800.0;
-	nv->disp_period_us = 1e6 / 60.0;
+	nv->disp_period_us = 1e6 / 90.0;
 	nv->track_nom_period_us = nv->disp_period_us;
 	nv->crystal_period_us = nv->disp_period_us;
 	nv->last_drawn_k = -1;
@@ -1351,7 +1367,7 @@ nv3d_ctx *nv3d_open(const char *fw_path)
 	nv->pres_swap_eyes = 1;
 	nv->pres_col_mode = NV3D_COL_1PX;
 	nv->pres_xtalk = 0.0f;
-	nv->req_vrr_hz = 60.0;
+	nv->req_vrr_hz = 90.0;
 	nv->req_vrr_force = 0;
 	nv->vrr_state = NV3D_VRR_PROBING;
 
@@ -1392,6 +1408,10 @@ nv3d_ctx *nv3d_open(const char *fw_path)
 				nv->ctx = ctx;
 				nv->dev = h;
 				nv->hw_poll_ok = (neps >= 4) ? 1 : 0;
+				nv->want_hw_poll = 0;
+				if (nv->hw_poll_ok) {
+					flush_hardware_controls(h);
+				}
 				if (pthread_create(&nv->thr, NULL, nv3d_pacer, nv) == 0) {
 					nv->thr_started = 1;
 				} else {
@@ -1472,11 +1492,14 @@ void nv3d_set_vrr(nv3d_ctx *nv, double vrr_hz, int vrr_force)
 	if (vrr_hz < 0.0 || !isfinite(vrr_hz)) vrr_hz = 0.0;
 	if (vrr_hz > 0.0 && vrr_hz < 30.0) vrr_hz = 30.0;
 	if (vrr_hz > 240.0) vrr_hz = 240.0;
+	int vf = vrr_force ? 1 : 0;
 
 	pthread_mutex_lock(&nv->pres_mtx);
-	nv->req_vrr_hz = vrr_hz;
-	nv->req_vrr_force = vrr_force ? 1 : 0;
-	nv->vrr_reprobe_req = 1;
+	if (fabs(nv->req_vrr_hz - vrr_hz) > 0.05 || nv->req_vrr_force != vf) {
+		nv->req_vrr_hz = vrr_hz;
+		nv->req_vrr_force = vf;
+		nv->vrr_reprobe_req = 1;
+	}
 	pthread_mutex_unlock(&nv->pres_mtx);
 }
 

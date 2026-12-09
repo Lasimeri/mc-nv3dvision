@@ -73,7 +73,7 @@ public final class Nv3dVisionClient implements ClientModInitializer {
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
                 registerCommands(dispatcher));
 
-        LOG.info("[nv3dvision] Initialized v4.5.1 (default swapped R/L eyes, 60.00 Hz VRR Alt = exact 30.00 Hz/eye matching 30.00 FPS/eye in-game, Col-Shut1px, xt=0%)");
+        LOG.info("[nv3dvision] Initialized v4.5.2 (90.00 Hz VRR Alt = 45.00 Hz/eye P1431-locked, 30.00 FPS/eye in-game, default swapped R/L, zero spurious VRR reprobes, Col-Shut1px xt=0%)");
     }
 
     private static void onClientTick(Minecraft mc) {
@@ -234,10 +234,10 @@ public final class Nv3dVisionClient implements ClientModInitializer {
                         }))
                         .then(ClientCommands.literal("auto").executes(ctx -> {
                             StereoEngine eng = StereoEngine.get();
-                            eng.config().vrrSyncHz = 60.0;
+                            eng.config().vrrSyncHz = 90.0;
                             eng.config().vrrForce = false;
                             eng.markConfigDirtyAndSave();
-                            ctx.getSource().sendFeedback(Component.literal("[NV3D] VRR Pacer AUTO 60.00 Hz (exact 30.00 Hz/eye matching 30.00 FPS/eye in-game)"));
+                            ctx.getSource().sendFeedback(Component.literal("[NV3D] VRR Pacer AUTO 90.00 Hz (45.00 Hz/eye P1431-locked, 30.00 FPS/eye in-game)"));
                             return 1;
                         }))
                         .then(ClientCommands.literal("force")
@@ -485,7 +485,7 @@ public final class Nv3dVisionClient implements ClientModInitializer {
         boolean vrr90 = eng.isVrrLowRateProfile();
         double ehz = eng.statEmitHz();
         src.sendFeedback(Component.literal(String.format(
-                "[NV3D v4.5.1] %s [%s] (%s xt=%.0f%%) | Game %.2f/%.0f FPS | Pres %.2f Hz (max %.1fms) | PLL %.2f Hz | IR %.2f Hz (%.2f/e) [%s%s%s] | USB %.1fus (sent %.0f err %.0f rea %.0f jit %.1fus) | Sep=%.2f%% IPD=%.3f Conv=%.1f Ph=%.0f Sh=%.0f %s 3DX=%s Hand3D=%s",
+                "[NV3D v4.5.2] %s [%s] (%s xt=%.0f%%) | Game %.2f/%.0f FPS | Pres %.2f Hz (max %.1fms) | PLL %.2f Hz | IR %.2f Hz (%.2f/e) [%s%s%s] | USB %.1fus (sent %.0f err %.0f rea %.0f jit %.1fus) | Sep=%.2f%% IPD=%.3f Conv=%.1f Ph=%.0f Sh=%.0f %s 3DX=%s Hand3D=%s",
                 cfg.enabled ? (eng.isDecoupledAttached() ? "DECOUPLED" : "FALLBACK") : "OFF",
                 eng.vrrBadge(),
                 cfg.colModeName(), cfg.activeXtalk(vrr90) * 100.0f,
