@@ -314,17 +314,21 @@ public final class StereoEngine {
             }
         }
 
+        boolean vrrJustUpdated = false;
         if (vrrCfgDirty && nativeHandle != 0L) {
             vrrCfgDirty = false;
+            vrrJustUpdated = true;
             NativeEmitter.setVrr(nativeHandle, cfg.vrrSyncHz, cfg.vrrForce);
+            NativeEmitter.stats(nativeHandle, nativeStats);
         }
 
         if (emitterCfgDirty && nativeHandle != 0L) {
             emitterCfgDirty = false;
-            boolean vrr90 = isVrrLowRateProfile();
-            double targetDispHz = (statVrrState() == NativeEmitter.VRR_LOCKED
-                    || statVrrState() == NativeEmitter.VRR_PROBING) && cfg.vrrSyncHz >= 30.0
-                    ? cfg.vrrSyncHz : detectedDispHz;
+            boolean vrrActive = vrrJustUpdated ? (cfg.vrrSyncHz >= 30.0)
+                    : (statVrrState() == NativeEmitter.VRR_LOCKED || statVrrState() == NativeEmitter.VRR_PROBING);
+            boolean vrr90 = vrrActive && cfg.vrrSyncHz >= 30.0 && cfg.vrrSyncHz <= 105.0;
+            lastVrr90Active = vrr90;
+            double targetDispHz = (vrrActive && cfg.vrrSyncHz >= 30.0) ? cfg.vrrSyncHz : detectedDispHz;
             double maxSh = NativeEmitter.maxShutterUs(targetDispHz, cfg.seqMode, cfg.emitOverrideHz);
             double effSh = Math.min(cfg.activeShutterUs(vrr90), maxSh);
             NativeEmitter.configure(nativeHandle, targetDispHz, cfg.seqMode,

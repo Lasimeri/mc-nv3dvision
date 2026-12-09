@@ -24,12 +24,12 @@ public final class StereoConfig {
     private static final Logger LOG = LoggerFactory.getLogger("nv3dvision");
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
 
-    public int schemaVersion = 12;
+    public int schemaVersion = 13;
     public boolean enabled = true;
     public double targetGameFps = 30.0;
     public int seqMode = NativeEmitter.SEQ_ALT;
-    public double emitOverrideHz = 0.0;              /* 0 = 1:1 VBlank->USB lockstep at 100.00 Hz Alt (50.00 Hz/eye) */
-    public double vrrSyncHz = 100.0;                 /* 100.00 Hz VRR Alt (50.00 Hz/eye) + 30.00 FPS/eye in-game */
+    public double emitOverrideHz = 0.0;              /* 0 = VRR-PLL crystal-immune sync (48.00 Hz USB on 96.00 Hz IR) */
+    public double vrrSyncHz = 96.0;                  /* 96.00 Hz VRR Alt (48.00 Hz/eye) + 30.00 FPS/eye in-game */
     public boolean vrrForce = false;                 /* true = skip windowed quantization fallback */
     public int colMode = NativeEmitter.COL_SHUT_1PX; /* 0=Col-Shut1px, 1=Col-Shut2px, 2=Full-Shut */
 
@@ -166,11 +166,12 @@ public final class StereoConfig {
                         cfg.colMode = NativeEmitter.COL_SHUT_1PX;
                         migrated = true;
                     }
-                    if (cfg.schemaVersion < 12) {
+                    if (cfg.schemaVersion < 13) {
+                        boolean keepSwap = (cfg.schemaVersion == 12);
                         cfg.enabled = true;
                         cfg.targetGameFps = 30.0;
                         cfg.seqMode = NativeEmitter.SEQ_ALT;
-                        cfg.vrrSyncHz = 100.0;
+                        cfg.vrrSyncHz = 96.0;
                         cfg.vrrForce = false;
                         cfg.emitOverrideHz = 0.0;
                         cfg.phaseUs = 5000.0;
@@ -182,9 +183,9 @@ public final class StereoConfig {
                         cfg.colMode = NativeEmitter.COL_SHUT_1PX;
                         cfg.ipdBlocks = 0.16f;
                         cfg.convergenceBlocks = 2.0f;
-                        cfg.swapEyes = true;
+                        if (!keepSwap) cfg.swapEyes = true;
                         cfg.hwControls = false;
-                        cfg.schemaVersion = 12;
+                        cfg.schemaVersion = 13;
                         migrated = true;
                     }
                     cfg.clamp();

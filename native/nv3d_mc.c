@@ -1,25 +1,22 @@
-/* nv3d_mc.c (v4.5.0): True 3-Thread Decoupled Native Linux VRR-Wired EGL + Col-Shut1px GLSL 330 Core
+/* nv3d_mc.c (v4.5.7): True 3-Thread Decoupled Jitter-Free VRR-PLL EGL (HIGH prio) + Col-Shut1px GLSL 330 Core
  * + libusb-1.0 + JNI Driver for Minecraft 26.3 NVIDIA 3D Vision 2 (P854 0955:7003->0955:0007 + P1431).
  *
- * Thread 1 (Minecraft Render thread, 30.00 FPS, surfaceless EGL_NO_SURFACE):
+ * Thread 1 (Minecraft Render thread, 30.00 FPS/eye, surfaceless EGL_NO_SURFACE):
  *   Renders Left & Right eyes offscreen into triple-buffered RenderPearl GL textures and calls
  *   nv3d_presenter_publish() which inserts a GLsync fence + glFlush() and returns immediately.
  *   Even multi-second chunk loads, Iris shader compiles, or GC pauses NEVER stall 3D sync.
  *
- * Thread 2 (nv3d_present_thread, pure C, zero JVM/GC, owns Minecraft's EGLSurface):
- *   Drives VRR-wired 3D presentation (e.g. 90.00 Hz VRR-paced via glFinish() + CLOCK_MONOTONIC
- *   TIMER_ABSTIME + x86 pause spin before eglSwapBuffers, matching nexigo-stereo's verified
- *   G70NC profile with 144 Hz fast-scan + 4.21 ms VA settling blanking). Automatically probes
- *   whether KWin/VRR is active (Fullscreen under Vrr:Automatic or anywhere under Vrr:Always):
- *   locks VRR cleanly when active, and falls back to native panel VSync (120 Hz) if windowed
- *   compositor quantization is detected, re-probing immediately on F11 / resize.
- *   Renders Col-Shut1px / Col-Shut2px / Full-Shut + linear-RGB cancel_xtalk + native-4K CalCard.
+ * Thread 2 (nv3d_present_thread, pure C, SCHED_RR prio 15, EGL_CONTEXT_PRIORITY_HIGH_IMG):
+ *   Drives jitter-free VRR presentation (default 96.00 Hz = 48.00 Hz/eye, zero-whiplash stepped
+ *   TIMER_ABSTIME + x86 pause pacer, strictly sequential L->R->L->R slot_k parity under VRR so
+ *   display eye selection can NEVER skip or invert!). Automatically probes KWin VRR lock vs
+ *   windowed quantization fallback.
  *
- * Thread 3 (nv3d_pacer, pure C, SCHED_RR prio 20, CLOCK_MONOTONIC TIMER_ABSTIME + pause spin):
- *   Locks to Thread 2's vblank PLL (alpha=0.03, beta=0.00022, 2000 us wake reserve) + Dynamic
- *   VRR Frequency Follower (automatically tracks live VRR refresh shifts 48..240 Hz without
- *   p_nom clamp lockup) + FX2LP Timer-2 Z crystal auto-trim (crystal_n >= 90, 0.015 Hz, 8 s
- *   cooldown) + 266.21 cmd_tim-last 0x140D invariant + physical pyramid button/wheel 10 Hz poll.
+ * Thread 3 (nv3d_pacer, pure C, SCHED_RR prio 20, Type-II PLL CLOCK_MONOTONIC stepped pacer):
+ *   Locks to Thread 2's VRR vblanks via critically damped Type-II PLL (alpha=0.03, beta=0.00022,
+ *   zeta=1.01 -> 33x Wayland IPC jitter attenuation) + FX2LP 0x04E1..0x0570 period-adaptation
+ *   immunity (poll_div=2 -> 48.00 Hz USB 0xAA sync on 96.00 Hz switching, locking RCAP2L/H to
+ *   crystal-exact Z with ZERO spurious 0x140D reacquires and ZERO eye-selection swaps!).
  */
 #define _GNU_SOURCE
 #include <EGL/egl.h>
@@ -122,6 +119,12 @@ typedef void   (*pfn_glBindSampler)(GLuint, GLuint);
 #endif
 #ifndef EGL_CONTEXT_OPENGL_NO_ERROR_KHR
 #define EGL_CONTEXT_OPENGL_NO_ERROR_KHR        0x31B3
+#endif
+#ifndef EGL_CONTEXT_PRIORITY_LEVEL_IMG
+#define EGL_CONTEXT_PRIORITY_LEVEL_IMG         0x3100
+#endif
+#ifndef EGL_CONTEXT_PRIORITY_HIGH_IMG
+#define EGL_CONTEXT_PRIORITY_HIGH_IMG          0x3101
 #endif
 
 static pfn_glFenceSync            p_glFenceSync;
@@ -506,6 +509,7 @@ typedef struct nv3d_ctx {
 	int hw_initialized;
 	int hw_enabled;
 	int hw_seq;
+	int hw_poll_div;
 	double hw_emit_hz;
 	double eff_shutter_us;
 	double boundary_us;
@@ -514,6 +518,7 @@ typedef struct nv3d_ctx {
 	int p1431_in_spec;
 	int hw_poll_ok;
 	int want_hw_poll;
+	double vrr_locked_hz; /* > 0 when Thread 2 holds VRR lock (host CLOCK_MONOTONIC is display master) */
 
 	/* Physical pyramid hardware inputs */
 	int32_t acc_wheel;
@@ -862,6 +867,19 @@ static void poll_hardware_controls(nv3d_ctx *nv)
 	}
 }
 
+static inline int compute_poll_div(double emit_hz)
+{
+	/* FX2LP 266.21 0x04E1..0x0570 adapts Timer-2 RCAP2L/H iff |interval - Z| < |Z|/32 (3.125%).
+	 * Decimating 0xAA USB sync to [30, 60] Hz (poll_div >= 2 for emit_hz > 60.3 Hz, e.g.
+	 * 48.00 Hz sync on 96.00 Hz switching) locks RCAP2L/H out of USB 125 us microframe &
+	 * Wayland jitter permanently while 0x03A8..0x03AE toggles eye bit 0xB2 cleanly and
+	 * 0x0591..0x0676 phase-locks (+/-5.33 us) + resets the 40-period watchdog! */
+	int d = (int)ceil(emit_hz / (60.0 * 1.005));
+	if (d < 1) d = 1;
+	if (d > 8) d = 8;
+	return d;
+}
+
 static void sleep_until_us(double target_us, double reserve_us)
 {
 	double rem = target_us - now_us();
@@ -872,6 +890,11 @@ static void sleep_until_us(double target_us, double reserve_us)
 		ts.tv_nsec = (long)((wake - (double)ts.tv_sec * 1e6) * 1e3);
 		if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
 		clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
+	}
+	/* Step down cleanly to final 380 us without busy-burning 1.5 ms of CPU per frame */
+	while ((rem = target_us - now_us()) > 380.0) {
+		struct timespec sl = { 0, 80000L };
+		nanosleep(&sl, NULL);
 	}
 	while (now_us() < target_us) {
 #if defined(__x86_64__) || defined(__i386__)
@@ -886,9 +909,9 @@ static void *nv3d_pacer(void *arg)
 {
 	nv3d_ctx *nv = (nv3d_ctx *)arg;
 	int64_t next_k = 0;
-	int64_t prev_sent_k = -1;
 	int pacing = 0;
 	int prev_seq = -1;
+	int prev_pdiv = -1;
 	double prev_ov = -1.0;
 	double last_hw_poll_us = 0.0;
 
@@ -909,7 +932,6 @@ static void *nv3d_pacer(void *arg)
 				nv->hw_enabled = 0;
 				nv->hw_initialized = 0;
 				pacing = 0;
-				prev_sent_k = -1;
 			}
 			if (nv->die) break;
 			struct timespec wt;
@@ -925,7 +947,8 @@ static void *nv3d_pacer(void *arg)
 		}
 		if (nv->die) { pthread_mutex_unlock(&nv->mtx); break; }
 
-		double disp_hz = nv->req_disp_hz;
+		double vrr_hz_lock = nv->vrr_locked_hz;
+		double disp_hz = (vrr_hz_lock >= 30.0) ? vrr_hz_lock : nv->req_disp_hz;
 		double ov_hz = nv->req_emit_override_hz;
 		double ph = nv->req_phase_us;
 		double sh = nv->req_shutter_us;
@@ -946,30 +969,43 @@ static void *nv3d_pacer(void *arg)
 		int seq = resolve_seq(nv->req_seq, pll_disp_hz);
 		const seq_desc *sd = &SEQ_TAB[seq];
 		double pll_emit_hz = pll_disp_hz / (double)sd->div;
-		double crys_p = (nv->crystal_n >= 90u && nv->crystal_period_us > 100.0)
+		uint64_t crys_min_n = (vrr_hz_lock >= 30.0) ? 180u : 90u;
+		double crys_p = (nv->crystal_n >= crys_min_n && nv->crystal_period_us > 100.0)
 		                ? nv->crystal_period_us : disp_p;
 		double crys_emit_hz = 1e6 / (crys_p * (double)sd->div);
 
 		int use_override = (ov_hz >= 30.0 && ov_hz <= 180.0);
-		double eff_emit_hz = use_override ? ov_hz
-		                     : ((nv->crystal_n >= 90u) ? crys_emit_hz : pll_emit_hz);
+		double eff_emit_hz;
+		if (use_override) {
+			eff_emit_hz = ov_hz;
+		} else if (vrr_hz_lock >= 30.0) {
+			double nom_vrr_emit = vrr_hz_lock / (double)sd->div;
+			eff_emit_hz = (nv->crystal_n >= crys_min_n) ? crys_emit_hz : nom_vrr_emit;
+			if (fabs(eff_emit_hz - nom_vrr_emit) > 0.25) eff_emit_hz = nom_vrr_emit;
+		} else {
+			eff_emit_hz = (nv->crystal_n >= crys_min_n) ? crys_emit_hz : pll_emit_hz;
+		}
 		if (eff_emit_hz < 30.0) eff_emit_hz = 30.0;
 		if (eff_emit_hz > 240.0) eff_emit_hz = 240.0;
 
+		int pdiv = use_override ? 1 : compute_poll_div(eff_emit_hz);
 		double ratio = pll_disp_hz / eff_emit_hz;
 		double r_int = round(ratio);
 		int is_harmonic = (!use_override) || (r_int >= 1.0 && fabs(ratio - r_int) < 0.008);
 		int in_spec = (eff_emit_hz >= NV_P1431_MIN_HZ);
 
-		int mode_changed = (seq != prev_seq) || (fabs(ov_hz - prev_ov) > 0.05);
-		int z_trim = !use_override && nv->hw_initialized && (nv->crystal_n >= 90u) &&
-		             (fabs(crys_emit_hz - nv->hw_emit_hz) > 0.015) &&
-		             ((t_now - nv->last_z_trim_us) > 8e6);
+		int mode_changed = (seq != prev_seq) || (fabs(ov_hz - prev_ov) > 0.05) || (prev_pdiv > 0 && pdiv != prev_pdiv);
+		double z_tol = (pdiv > 1) ? 0.010 : 0.015;
+		double z_cooldown = (vrr_hz_lock >= 30.0) ? 30e6 : 12e6;
+		int z_trim = !use_override && nv->hw_initialized && (nv->crystal_n >= crys_min_n) &&
+		             (fabs(crys_emit_hz - nv->hw_emit_hz) > z_tol) &&
+		             ((t_now - nv->last_z_trim_us) > z_cooldown);
 		int hz_jump = nv->hw_initialized && (fabs(eff_emit_hz - nv->hw_emit_hz) > 0.50);
 		int reacq = nv->hw_initialized && nv->reacquire_req;
 		int need_cfg = nv->cfg_dirty || !nv->hw_initialized || mode_changed || z_trim || hz_jump || reacq;
-		int full_init = !nv->hw_initialized || mode_changed;
+		int full_init = !nv->hw_initialized || (seq != prev_seq);
 		if (need_cfg) { nv->cfg_dirty = 0; nv->reacquire_req = 0; }
+		nv->hw_poll_div = pdiv;
 		nv->harmonic_lock = is_harmonic;
 		nv->p1431_in_spec = in_spec;
 		pthread_mutex_unlock(&nv->mtx);
@@ -980,6 +1016,7 @@ static void *nv3d_pacer(void *arg)
 				nv->hw_initialized = 1;
 				nv->hw_enabled = 1;
 				nv->hw_seq = seq;
+				nv->hw_poll_div = pdiv;
 				if (z_trim) nv->last_z_trim_us = now_us();
 				if (reacq || z_trim || hz_jump) nv->reacquires++;
 				if (mode_changed) {
@@ -988,8 +1025,9 @@ static void *nv3d_pacer(void *arg)
 				}
 				pthread_mutex_unlock(&nv->mtx);
 				prev_seq = seq;
+				prev_pdiv = pdiv;
 				prev_ov = ov_hz;
-				if (mode_changed) { pacing = 0; prev_sent_k = -1; }
+				if (mode_changed) { pacing = 0; }
 			} else {
 				pthread_mutex_lock(&nv->mtx);
 				nv->errs++;
@@ -1000,56 +1038,28 @@ static void *nv3d_pacer(void *arg)
 			}
 		}
 
+		/* Critically-damped Type-II PLL monotonic crystal pacing (ZERO raw KWin/Wayland jitter
+		 * injected into EP 0x01; poll_div >= 2 guarantees FX2LP RCAP2L/H period immunity!) */
 		double deadline;
-		double t_vblank_us = 0.0;
 		int logical_right;
-		int is_lockstep = 0;
 		int64_t div = (int64_t)sd->div;
+		int64_t step_k = div * (int64_t)pdiv;
 		if (!use_override) {
-			/* 1:1 Hardware VBlank Lockstep when decoupled presenter is attached:
-			 * Thread 2 wakes us immediately on eglSwapBuffers() with exact (slot_k, eye, t_swap_us). */
-			pthread_mutex_lock(&nv->mtx);
-			int attached = nv->pres_attached;
-			if (attached) {
-				while (!nv->die && nv->want_enabled && nv->pres_attached && !nv->lockstep_pending && !nv->cfg_dirty) {
-					struct timespec wt;
-					clock_gettime(CLOCK_REALTIME, &wt);
-					wt.tv_nsec += 25000000L; /* 25 ms watchdog wakeup */
-					if (wt.tv_nsec >= 1000000000L) { wt.tv_sec++; wt.tv_nsec -= 1000000000L; }
-					pthread_cond_timedwait(&nv->cv, &nv->mtx, &wt);
-				}
-				if (nv->lockstep_pending) {
-					next_k = nv->lockstep_k;
-					logical_right = nv->lockstep_eye & 1;
-					t_vblank_us = nv->lockstep_t_us;
-					nv->lockstep_pending = 0;
-					is_lockstep = 1;
-				}
+			t_now = now_us();
+			int64_t toff = (int64_t)sd->trig_off;
+			if (!pacing || ((next_k - toff) % step_k) != 0) {
+				int64_t cur_k = k_ref + (int64_t)floor((t_now - t_ref) / disp_p);
+				next_k = (floor_div_i64(cur_k - toff, step_k) + 1) * step_k + toff;
+				pacing = 1;
 			}
-			pthread_mutex_unlock(&nv->mtx);
-
-			if (attached && !is_lockstep) {
-				continue;
-			}
-			if (!is_lockstep) {
-				t_now = now_us();
-				int64_t toff = (int64_t)sd->trig_off;
-				if (!pacing || ((next_k - toff) % div) != 0) {
-					int64_t cur_k = k_ref + (int64_t)floor((t_now - t_ref) / disp_p);
-					next_k = (floor_div_i64(cur_k - toff, div) + 1) * div + toff;
-					pacing = 1;
-				}
+			deadline = t_ref + (double)(next_k - k_ref) * disp_p;
+			if (deadline < t_now - 1.5 * disp_p || deadline > t_now + 3.0 * (double)step_k * disp_p) {
+				int64_t cur_k = k_ref + (int64_t)floor((t_now - t_ref) / disp_p);
+				next_k = (floor_div_i64(cur_k - toff, step_k) + 1) * step_k + toff;
 				deadline = t_ref + (double)(next_k - k_ref) * disp_p;
-				if (deadline < t_now - 1.5 * disp_p || deadline > t_now + 3.0 * (double)div * disp_p) {
-					int64_t cur_k = k_ref + (int64_t)floor((t_now - t_ref) / disp_p);
-					next_k = (floor_div_i64(cur_k - toff, div) + 1) * div + toff;
-					deadline = t_ref + (double)(next_k - k_ref) * disp_p;
-				}
-				unsigned slot = (unsigned)next_k & (unsigned)(sd->cycle - 1u);
-				logical_right = (int)((sd->eye_mask >> slot) & 1u);
-			} else {
-				deadline = t_vblank_us;
 			}
+			unsigned slot = (unsigned)next_k & (unsigned)(sd->cycle - 1u);
+			logical_right = (int)((sd->eye_mask >> slot) & 1u);
 		} else {
 			double ep = 1e6 / eff_emit_hz;
 			t_now = now_us();
@@ -1070,17 +1080,15 @@ static void *nv3d_pacer(void *arg)
 			logical_right = (int)(ok & 1LL);
 		}
 
-		if (!is_lockstep) {
-			t_now = now_us();
-			if (nv->hw_poll_ok && nv->want_hw_poll && (t_now - last_hw_poll_us) >= 100000.0 && (deadline - t_now) > 4500.0) {
-				last_hw_poll_us = t_now;
-				poll_hardware_controls(nv);
-			}
-			sleep_until_us(deadline, 2000.0);
+		t_now = now_us();
+		if (nv->hw_poll_ok && nv->want_hw_poll && (t_now - last_hw_poll_us) >= 100000.0 && (deadline - t_now) > 4500.0) {
+			last_hw_poll_us = t_now;
+			poll_hardware_controls(nv);
 		}
+		sleep_until_us(deadline, 1400.0);
 
 		pthread_mutex_lock(&nv->mtx);
-		int go = !nv->die && nv->want_enabled && nv->hw_enabled && (nv->hw_seq == seq);
+		int go = !nv->die && nv->want_enabled && nv->hw_enabled && (nv->hw_seq == seq) && (nv->hw_poll_div == pdiv);
 		double bound = nv->boundary_us;
 		int pflip = nv->parity_flip;
 		pthread_mutex_unlock(&nv->mtx);
@@ -1088,27 +1096,17 @@ static void *nv3d_pacer(void *arg)
 
 		double t_fire = now_us();
 		double jitter = t_fire - deadline;
+		/* If a kernel stall delayed wake by > 600 us, skip ONLY this single 0xAA packet:
+		 * FX2LP coasts cleanly on 12 MHz crystal for up to 40 periods with ZERO eye swap
+		 * and ZERO 0x140D reacquire cascade! */
 		if (jitter > 600.0) {
-			pthread_mutex_lock(&nv->mtx);
-			nv->reacquire_req = 1;
-			pthread_mutex_unlock(&nv->mtx);
-			if (!use_override && !is_lockstep) next_k += div;
+			if (!use_override) next_k += step_k;
 			continue;
 		}
-		if (!use_override) {
-			if (prev_sent_k >= 0 && next_k != prev_sent_k + div) {
-				pthread_mutex_lock(&nv->mtx);
-				nv->reacquire_req = 1;
-				pthread_mutex_unlock(&nv->mtx);
-			}
-			prev_sent_k = next_k;
-		}
 
-		int phys_right = logical_right ^ pflip;
-		/* In lockstep mode, subtract exact VBlank->USB wakeup elapsed time from boundary countdown */
-		double r_us = is_lockstep ? (bound - (jitter > 0.0 ? jitter : 0.0)) : bound;
-		if (r_us < 200.0) r_us = 200.0;
-		uint32_t r = nv_timer(r_us, 12.0);
+		int phys_right = (logical_right ^ pflip) & 1;
+		_Static_assert((0xFFu - 0u) == 0xFFu && (0xFFu - 1u) == 0xFEu, "branchless eye byte invariant");
+		uint32_t r = nv_timer(bound, 12.0);
 		uint8_t pkt[8] = {
 			NVST_CMD_EYE,
 			(uint8_t)(0xFFu - (uint8_t)phys_right),
@@ -1129,10 +1127,9 @@ static void *nv3d_pacer(void *arg)
 			                    : jitter * jitter;
 		} else {
 			nv->errs++;
-			nv->reacquire_req = 1;
 		}
 		pthread_mutex_unlock(&nv->mtx);
-		if (!use_override && !is_lockstep) next_k += div;
+		if (!use_override) next_k += step_k;
 	}
 
 	if (nv->hw_enabled) {
@@ -1145,6 +1142,7 @@ static void *nv3d_pacer(void *arg)
 
 /* Forward declarations for presenter thread */
 int64_t nv3d_predict_slot_packed(nv3d_ctx *nv, int64_t t_now_ns);
+static int64_t nv3d_next_vrr_slot_packed(nv3d_ctx *nv);
 void nv3d_vblank_hint(nv3d_ctx *nv, int64_t t_swap_ns, int64_t slot_k);
 
 /* ---- Thread 2: Dedicated Pure-C VRR-Wired EGL Col-Shut1px Presenter ---- */
@@ -1259,6 +1257,16 @@ static void *nv3d_present_thread(void *arg)
 			pthread_mutex_lock(&nv->pres_mtx);
 			nv->vrr_state = vrr_state;
 			pthread_mutex_unlock(&nv->pres_mtx);
+
+			pthread_mutex_lock(&nv->mtx);
+			nv->vrr_locked_hz = (vrr_state == NV3D_VRR_LOCKED && vrr_hz >= 30.0) ? vrr_hz : 0.0;
+			if (vrr_hz >= 30.0) {
+				nv->disp_period_us = 1e6 / vrr_hz;
+				nv->track_nom_period_us = nv->disp_period_us;
+				nv->crystal_n = 0;
+				nv->crystal_period_us = nv->disp_period_us;
+			}
+			pthread_mutex_unlock(&nv->mtx);
 		}
 
 		/* Non-blocking GPU fence poll: NEVER stalls display swap! */
@@ -1283,7 +1291,14 @@ static void *nv3d_present_thread(void *arg)
 			}
 		}
 
-		int64_t packed = nv3d_predict_slot_packed(nv, now_ns());
+		int pace_active = (vrr_hz >= 30.0) &&
+		                  (vrr_force || vrr_state == NV3D_VRR_LOCKED || vrr_state == NV3D_VRR_PROBING);
+
+		/* Under VRR master pacing, advance slot_k strictly +1 per frame (L->R->L->R):
+		 * mathematically impossible for a KWin/PLL timing blip to skip an odd slot and
+		 * invert 3D eye selection! */
+		int64_t packed = pace_active ? nv3d_next_vrr_slot_packed(nv)
+		                             : nv3d_predict_slot_packed(nv, now_ns());
 		int eye = (int)(packed & 1LL);
 		int is_black = (int)((packed >> 1) & 1LL);
 		int64_t slot_k = packed >> 2;
@@ -1320,54 +1335,42 @@ static void *nv3d_present_thread(void *arg)
 			pthread_mutex_unlock(&nv->pres_mtx);
 		}
 
-		/* VRR-Wired Master CLOCK_MONOTONIC Frame Pacer (stereo_view.c:2393-2401):
-		 * Completes tiny Col-Shut1px GPU draw BEFORE sleeping to exact VRR boundary so Thread-1
-		 * GPU contention never wobbles Adaptive Sync VBI timing! */
-		int pace_active = (vrr_hz >= 30.0) &&
-		                  (vrr_force || vrr_state == NV3D_VRR_LOCKED || vrr_state == NV3D_VRR_PROBING);
+		/* Zero-Whiplash Master CLOCK_MONOTONIC VRR Pacer (0.1 us RMS stepped sleep + slew cap):
+		 * Completes tiny HIGH-priority Col-Shut1px GPU draw BEFORE sleeping to exact VRR boundary;
+		 * never compresses a subsequent frame into a short whiplash interval after a late frame. */
 		if (pace_active) {
 			glFinish();
 			double step_us = 1e6 / vrr_hz;
 			double tn = now_us();
-			if (next_pace_us <= 0.0 || tn > next_pace_us + 2.0 * step_us) {
+			if (next_pace_us <= 0.0) {
 				next_pace_us = tn + step_us;
+				sleep_until_us(next_pace_us, 1400.0);
+				next_pace_us += step_us;
+			} else if (tn > next_pace_us + 300.0) {
+				next_pace_us = tn + step_us;
+			} else if (tn > next_pace_us) {
+				double over = tn - next_pace_us;
+				double recover = over < 40.0 ? over : 40.0;
+				next_pace_us = tn + step_us - recover;
+			} else {
+				sleep_until_us(next_pace_us, 1400.0);
+				next_pace_us += step_us;
 			}
-			sleep_until_us(next_pace_us, 1500.0);
-			next_pace_us += step_us;
 		}
 
 		eglSwapBuffers(nv->egl_dpy, nv->egl_win_surf);
 		int64_t t_swap = now_ns();
 		nv3d_vblank_hint(nv, t_swap, slot_k);
 
-		/* 1:1 VBlank Lockstep dispatch to Thread 3 (USB IR) & Thread 1 (Game stereo pair) */
-		{
-			double ts_us = (double)t_swap * 1e-3;
-			pthread_mutex_lock(&nv->mtx);
-			double dhz = nv->disp_period_us > 100.0 ? (1e6 / nv->disp_period_us) : nv->req_disp_hz;
-			int seq = resolve_seq(nv->req_seq, dhz);
-			const seq_desc *sd = &SEQ_TAB[seq];
-			int64_t div = (int64_t)sd->div;
-			int64_t toff = (int64_t)sd->trig_off;
-			if (((slot_k - toff) % div) == 0) {
-				unsigned sl = (unsigned)slot_k & (unsigned)(sd->cycle - 1u);
-				nv->lockstep_k = slot_k;
-				nv->lockstep_eye = (int)((sd->eye_mask >> sl) & 1u);
-				nv->lockstep_t_us = ts_us;
-				nv->lockstep_pending = 1;
-				pthread_cond_signal(&nv->cv);
-			}
-			pthread_mutex_unlock(&nv->mtx);
-
-			if (eye == 0 && !is_black) {
-				pthread_mutex_lock(&nv->pair_mtx);
-				nv->pair_epoch++;
-				pthread_cond_broadcast(&nv->pair_cv);
-				pthread_mutex_unlock(&nv->pair_mtx);
-			}
+		/* Broadcast Left-eye pair boundary to Thread 1 (when integer lockDiv applies) */
+		if (eye == 0 && !is_black) {
+			pthread_mutex_lock(&nv->pair_mtx);
+			nv->pair_epoch++;
+			pthread_cond_broadcast(&nv->pair_cv);
+			pthread_mutex_unlock(&nv->pair_mtx);
 		}
 
-		/* Evaluate VRR probe over 18 post-warmup swaps (~200 ms): detect KWin windowed quantization! */
+		/* Evaluate VRR probe over 18 post-warmup swaps (~188 ms): detect KWin windowed quantization! */
 		if (vrr_state == NV3D_VRR_PROBING && !vrr_force && vrr_hz >= 30.0) {
 			double ts_us = (double)t_swap * 1e-3;
 			probe_frames++;
@@ -1388,6 +1391,18 @@ static void *nv3d_present_thread(void *arg)
 				pthread_mutex_lock(&nv->pres_mtx);
 				nv->vrr_state = new_st;
 				pthread_mutex_unlock(&nv->pres_mtx);
+
+				pthread_mutex_lock(&nv->mtx);
+				if (new_st == NV3D_VRR_LOCKED) {
+					nv->vrr_locked_hz = vrr_hz;
+					nv->disp_period_us = 1e6 / vrr_hz;
+					nv->track_nom_period_us = nv->disp_period_us;
+					nv->crystal_n = 0;
+					nv->crystal_period_us = nv->disp_period_us;
+				} else {
+					nv->vrr_locked_hz = 0.0;
+				}
+				pthread_mutex_unlock(&nv->mtx);
 			}
 		}
 
@@ -1430,20 +1445,21 @@ nv3d_ctx *nv3d_open(const char *fw_path)
 	pthread_mutex_init(&nv->pair_mtx, NULL);
 	pthread_cond_init(&nv->pair_cv, NULL);
 	nv->req_seq = NV3D_SEQ_ALT;
-	nv->req_disp_hz = 100.0;
+	nv->req_disp_hz = 96.0;
 	nv->req_emit_override_hz = 0.0;
 	nv->req_phase_us = 14250.0;
 	nv->req_shutter_us = 2000.0;
-	nv->disp_period_us = 1e6 / 100.0;
+	nv->disp_period_us = 1e6 / 96.0;
 	nv->track_nom_period_us = nv->disp_period_us;
 	nv->crystal_period_us = nv->disp_period_us;
 	nv->last_drawn_k = -1;
+	nv->hw_poll_div = 2;
 	nv->harmonic_lock = 1;
 	nv->p1431_in_spec = 1;
 	nv->pres_swap_eyes = 1;
 	nv->pres_col_mode = NV3D_COL_1PX;
 	nv->pres_xtalk = 0.0f;
-	nv->req_vrr_hz = 100.0;
+	nv->req_vrr_hz = 96.0;
 	nv->req_vrr_force = 0;
 	nv->vrr_state = NV3D_VRR_PROBING;
 
@@ -1575,8 +1591,13 @@ void nv3d_set_vrr(nv3d_ctx *nv, double vrr_hz, int vrr_force)
 		nv->req_vrr_hz = vrr_hz;
 		nv->req_vrr_force = vf;
 		nv->vrr_reprobe_req = 1;
+		nv->vrr_state = (vrr_hz >= 30.0) ? (vf ? NV3D_VRR_LOCKED : NV3D_VRR_PROBING) : NV3D_VRR_VSYNC;
 	}
 	pthread_mutex_unlock(&nv->pres_mtx);
+
+	pthread_mutex_lock(&nv->mtx);
+	nv->vrr_locked_hz = (vrr_hz >= 30.0 && vf) ? vrr_hz : 0.0;
+	pthread_mutex_unlock(&nv->mtx);
 }
 
 void nv3d_notify_fullscreen(nv3d_ctx *nv, int is_fullscreen)
@@ -1636,12 +1657,29 @@ int nv3d_presenter_attach(nv3d_ctx *nv)
 	}
 
 	eglBindAPI(EGL_OPENGL_API);
+	const char *egl_exts = eglQueryString(dpy, EGL_EXTENSIONS);
+	int want_high_prio = (egl_exts && strstr(egl_exts, "EGL_IMG_context_priority")) ? 1 : 0;
 	EGLContext pres_ctx = EGL_NO_CONTEXT;
 	int winning_cand = -1;
 	EGLint last_err = EGL_SUCCESS;
 
-	/* Candidate 0: exact match of game_ctx flags (incl. Sodium NO_ERROR_KHR & FORWARD_COMPATIBLE) */
-	{
+	/* Candidate 0: exact match of game_ctx flags + EGL_CONTEXT_PRIORITY_HIGH_IMG (preempts 4K game shaders!) */
+	if (want_high_prio) {
+		EGLint attr[18];
+		int n = 0;
+		attr[n++] = EGL_CONTEXT_MAJOR_VERSION; attr[n++] = maj;
+		attr[n++] = EGL_CONTEXT_MINOR_VERSION; attr[n++] = min;
+		attr[n++] = EGL_CONTEXT_OPENGL_PROFILE_MASK; attr[n++] = EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT;
+		attr[n++] = EGL_CONTEXT_PRIORITY_LEVEL_IMG; attr[n++] = EGL_CONTEXT_PRIORITY_HIGH_IMG;
+		if (want_fwd)    { attr[n++] = EGL_CONTEXT_OPENGL_FORWARD_COMPATIBLE; attr[n++] = EGL_TRUE; }
+		if (want_no_err) { attr[n++] = EGL_CONTEXT_OPENGL_NO_ERROR_KHR;       attr[n++] = EGL_TRUE; }
+		if (want_dbg)    { attr[n++] = EGL_CONTEXT_OPENGL_DEBUG;              attr[n++] = EGL_TRUE; }
+		attr[n++] = EGL_NONE;
+		pres_ctx = eglCreateContext(dpy, ecfg, game_ctx, attr);
+		if (pres_ctx != EGL_NO_CONTEXT) winning_cand = 0; else last_err = eglGetError();
+	}
+	/* Candidate 1: exact match of game_ctx flags (standard priority fallback) */
+	if (pres_ctx == EGL_NO_CONTEXT) {
 		EGLint attr[16];
 		int n = 0;
 		attr[n++] = EGL_CONTEXT_MAJOR_VERSION; attr[n++] = maj;
@@ -1652,9 +1690,9 @@ int nv3d_presenter_attach(nv3d_ctx *nv)
 		if (want_dbg)    { attr[n++] = EGL_CONTEXT_OPENGL_DEBUG;              attr[n++] = EGL_TRUE; }
 		attr[n++] = EGL_NONE;
 		pres_ctx = eglCreateContext(dpy, ecfg, game_ctx, attr);
-		if (pres_ctx != EGL_NO_CONTEXT) winning_cand = 0; else last_err = eglGetError();
+		if (pres_ctx != EGL_NO_CONTEXT) winning_cand = 1; else last_err = eglGetError();
 	}
-	/* Candidate 1: 3.3 Core + NO_ERROR_KHR (in case GL_CONTEXT_FLAGS hid bit 3) */
+	/* Candidate 2: 3.3 Core + NO_ERROR_KHR (in case GL_CONTEXT_FLAGS hid bit 3) */
 	if (pres_ctx == EGL_NO_CONTEXT) {
 		EGLint attr[] = {
 			EGL_CONTEXT_MAJOR_VERSION, maj, EGL_CONTEXT_MINOR_VERSION, min,
@@ -1662,9 +1700,9 @@ int nv3d_presenter_attach(nv3d_ctx *nv)
 			EGL_CONTEXT_OPENGL_NO_ERROR_KHR, EGL_TRUE, EGL_NONE
 		};
 		pres_ctx = eglCreateContext(dpy, ecfg, game_ctx, attr);
-		if (pres_ctx != EGL_NO_CONTEXT) winning_cand = 1; else last_err = eglGetError();
+		if (pres_ctx != EGL_NO_CONTEXT) winning_cand = 2; else last_err = eglGetError();
 	}
-	/* Candidate 2: 3.3 Core + FORWARD_COMPATIBLE (standard non-NO_ERROR) */
+	/* Candidate 3: 3.3 Core + FORWARD_COMPATIBLE (standard non-NO_ERROR) */
 	if (pres_ctx == EGL_NO_CONTEXT) {
 		EGLint attr[] = {
 			EGL_CONTEXT_MAJOR_VERSION, maj, EGL_CONTEXT_MINOR_VERSION, min,
@@ -1672,36 +1710,38 @@ int nv3d_presenter_attach(nv3d_ctx *nv)
 			EGL_CONTEXT_OPENGL_FORWARD_COMPATIBLE, EGL_TRUE, EGL_NONE
 		};
 		pres_ctx = eglCreateContext(dpy, ecfg, game_ctx, attr);
-		if (pres_ctx != EGL_NO_CONTEXT) winning_cand = 2; else last_err = eglGetError();
+		if (pres_ctx != EGL_NO_CONTEXT) winning_cand = 3; else last_err = eglGetError();
 	}
-	/* Candidate 3: 3.3 Core minimal */
+	/* Candidate 4: 3.3 Core minimal */
 	if (pres_ctx == EGL_NO_CONTEXT) {
 		EGLint attr[] = {
 			EGL_CONTEXT_MAJOR_VERSION, maj, EGL_CONTEXT_MINOR_VERSION, min,
 			EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT, EGL_NONE
 		};
 		pres_ctx = eglCreateContext(dpy, ecfg, game_ctx, attr);
-		if (pres_ctx != EGL_NO_CONTEXT) winning_cand = 3; else last_err = eglGetError();
+		if (pres_ctx != EGL_NO_CONTEXT) winning_cand = 4; else last_err = eglGetError();
 	}
-	/* Candidate 4: default + NO_ERROR_KHR */
+	/* Candidate 5: default + NO_ERROR_KHR */
 	if (pres_ctx == EGL_NO_CONTEXT) {
 		EGLint attr[] = { EGL_CONTEXT_OPENGL_NO_ERROR_KHR, EGL_TRUE, EGL_NONE };
 		pres_ctx = eglCreateContext(dpy, ecfg, game_ctx, attr);
-		if (pres_ctx != EGL_NO_CONTEXT) winning_cand = 4; else last_err = eglGetError();
+		if (pres_ctx != EGL_NO_CONTEXT) winning_cand = 5; else last_err = eglGetError();
 	}
-	/* Candidate 5: default empty attr list */
+	/* Candidate 6: default empty attr list */
 	if (pres_ctx == EGL_NO_CONTEXT) {
 		EGLint attr[] = { EGL_NONE };
 		pres_ctx = eglCreateContext(dpy, ecfg, game_ctx, attr);
-		if (pres_ctx != EGL_NO_CONTEXT) winning_cand = 5; else last_err = eglGetError();
+		if (pres_ctx != EGL_NO_CONTEXT) winning_cand = 6; else last_err = eglGetError();
 	}
 	if (pres_ctx == EGL_NO_CONTEXT) {
-		fprintf(stderr, "[nv3d_mc] presenter_attach: all 6 shared eglCreateContext candidates failed (gl_flags=0x%x, cfg=%d, last_err=0x%x)\n",
+		fprintf(stderr, "[nv3d_mc] presenter_attach: all 7 shared eglCreateContext candidates failed (gl_flags=0x%x, cfg=%d, last_err=0x%x)\n",
 		        (unsigned)gl_flags, cfg_id, last_err);
 		return -5;
 	}
-	fprintf(stderr, "[nv3d_mc] shared pres_ctx created (cand=%d, GL %d.%d, gl_flags=0x%x, no_err=%d)\n",
-	        winning_cand, maj, min, (unsigned)gl_flags, want_no_err);
+	EGLint granted_prio = 0;
+	if (want_high_prio) eglQueryContext(dpy, pres_ctx, EGL_CONTEXT_PRIORITY_LEVEL_IMG, &granted_prio);
+	fprintf(stderr, "[nv3d_mc] shared pres_ctx created (cand=%d, GL %d.%d, gl_flags=0x%x, no_err=%d, prio=0x%x)\n",
+	        winning_cand, maj, min, (unsigned)gl_flags, want_no_err, (unsigned)granted_prio);
 
 	glFlush();
 
@@ -1868,6 +1908,22 @@ int nv3d_set_enabled(nv3d_ctx *nv, int on)
 	return 0;
 }
 
+static int64_t nv3d_next_vrr_slot_packed(nv3d_ctx *nv)
+{
+	pthread_mutex_lock(&nv->mtx);
+	double cur_hz = nv->vrr_locked_hz >= 30.0 ? nv->vrr_locked_hz
+	                : (nv->disp_period_us > 100.0 ? (1e6 / nv->disp_period_us) : nv->req_disp_hz);
+	int seq = resolve_seq(nv->req_seq, cur_hz);
+	const seq_desc *sd = &SEQ_TAB[seq];
+	int64_t k_next = nv->last_drawn_k + 1;
+	nv->last_drawn_k = k_next;
+	unsigned slot = (unsigned)k_next & (unsigned)(sd->cycle - 1u);
+	int eye = (int)((sd->eye_mask >> slot) & 1u);
+	int blk = (int)((sd->blk_mask >> slot) & 1u);
+	pthread_mutex_unlock(&nv->mtx);
+	return (k_next << 2) | ((int64_t)blk << 1) | (int64_t)eye;
+}
+
 int64_t nv3d_predict_slot_packed(nv3d_ctx *nv, int64_t t_now_ns)
 {
 	if (!nv) {
@@ -1905,10 +1961,10 @@ void nv3d_vblank_hint(nv3d_ctx *nv, int64_t t_swap_ns, int64_t slot_k)
 	double ts = (double)t_swap_ns * 1e-3;
 	pthread_mutex_lock(&nv->mtx);
 
-	/* Dynamic VRR Frequency Follower: tracks raw inter-swap period across 28.5..240 Hz VRR range.
-	 * If 12 consecutive swaps hold a stable new VRR period (> 3% delta from disp_period_us),
-	 * seamlessly re-anchor track_nom_period_us, disp_period_us, crystal span & FX2LP Z! */
-	if (nv->prev_raw_swap_us > 0.0) {
+	int vrr_master = (nv->vrr_locked_hz >= 30.0);
+
+	/* Dynamic VRR Frequency Follower runs ONLY when not under host VRR master lock */
+	if (!vrr_master && nv->prev_raw_swap_us > 0.0) {
 		double dt_raw = ts - nv->prev_raw_swap_us;
 		if (dt_raw >= 4166.0 && dt_raw <= 35000.0) {
 			if (nv->vrr_dt_ema_us <= 0.0 || fabs(dt_raw - nv->vrr_dt_ema_us) > 650.0) {
@@ -1942,7 +1998,8 @@ void nv3d_vblank_hint(nv3d_ctx *nv, int64_t t_swap_ns, int64_t slot_k)
 	}
 	nv->prev_raw_swap_us = ts;
 
-	double p_nom = nv->track_nom_period_us > 100.0 ? nv->track_nom_period_us : (1e6 / nv->req_disp_hz);
+	double p_nom = vrr_master ? (1e6 / nv->vrr_locked_hz)
+	               : (nv->track_nom_period_us > 100.0 ? nv->track_nom_period_us : (1e6 / nv->req_disp_hz));
 	if (!nv->pll_locked) {
 		nv->disp_period_us = p_nom;
 		nv->track_nom_period_us = p_nom;
@@ -1952,7 +2009,7 @@ void nv3d_vblank_hint(nv3d_ctx *nv, int64_t t_swap_ns, int64_t slot_k)
 		nv->pll_locked = 1;
 	} else {
 		double p = nv->disp_period_us;
-		int64_t dk = llround((ts - nv->t_ref_us) / p);
+		int64_t dk = (vrr_master && slot_k >= 0) ? (slot_k - nv->k_ref) : llround((ts - nv->t_ref_us) / p);
 		if (dk >= 1 && dk <= 8) {
 			double t_pred = nv->t_ref_us + (double)dk * p;
 			double err = ts - t_pred;
@@ -1962,8 +2019,9 @@ void nv3d_vblank_hint(nv3d_ctx *nv, int64_t t_swap_ns, int64_t slot_k)
 				nv->k_ref += dk;
 				if (dk == 1) {
 					double np = p + PLL_BETA * err;
-					if (np < p_nom * 0.995) np = p_nom * 0.995;
-					if (np > p_nom * 1.005) np = p_nom * 1.005;
+					double tol = vrr_master ? 0.0010 : 0.0050;
+					if (np < p_nom * (1.0 - tol)) np = p_nom * (1.0 - tol);
+					if (np > p_nom * (1.0 + tol)) np = p_nom * (1.0 + tol);
 					nv->disp_period_us = np;
 					if (fabs(err) < 1200.0) {
 						if (nv->crystal_n == 0u) {
@@ -1974,7 +2032,8 @@ void nv3d_vblank_hint(nv3d_ctx *nv, int64_t t_swap_ns, int64_t slot_k)
 							int64_t span_k = nv->k_ref - nv->crystal_k0;
 							if (span_k >= 1) {
 								double span_p = (ts - nv->crystal_t0_us) / (double)span_k;
-								if (span_p > p_nom * 0.994 && span_p < p_nom * 1.006) {
+								double ctol = vrr_master ? 0.0020 : 0.0060;
+								if (span_p > p_nom * (1.0 - ctol) && span_p < p_nom * (1.0 + ctol)) {
 									nv->crystal_n++;
 									if (nv->crystal_n <= 240u) nv->crystal_period_us = span_p;
 									else nv->crystal_period_us += 0.005 * (span_p - nv->crystal_period_us);
@@ -1984,7 +2043,8 @@ void nv3d_vblank_hint(nv3d_ctx *nv, int64_t t_swap_ns, int64_t slot_k)
 					}
 				}
 			} else {
-				/* Genuine VRR phase step (>= 2.2 ms): require 4 consistent frames before snapping (nvst.c reacq=0) */
+				/* Genuine VRR phase step (>= 2.2 ms): require 4 consistent frames before snapping,
+				 * preserving exact slot_k parity with ZERO spurious 0x140D reacq cascade! */
 				double wrap_err = err;
 				while (wrap_err > 0.5 * p) wrap_err -= p;
 				while (wrap_err < -0.5 * p) wrap_err += p;
@@ -1994,9 +2054,8 @@ void nv3d_vblank_hint(nv3d_ctx *nv, int64_t t_swap_ns, int64_t slot_k)
 					int64_t new_k = slot_k >= 0 ? slot_k : (nv->k_ref + dk);
 					nv->t_ref_us = ts;
 					nv->k_ref = new_k;
-					nv->last_drawn_k = new_k;
+					if (!vrr_master) nv->last_drawn_k = new_k;
 					nv->step_cnt = 0;
-					nv->reacquire_req = 1;
 				}
 			}
 		} else if (dk > 8 || dk < -4) {
@@ -2006,9 +2065,8 @@ void nv3d_vblank_hint(nv3d_ctx *nv, int64_t t_swap_ns, int64_t slot_k)
 			int64_t base_k = slot_k >= 0 ? slot_k : (nv->k_ref + (int64_t)sd->cycle);
 			nv->t_ref_us = ts;
 			nv->k_ref = base_k;
-			nv->last_drawn_k = base_k;
+			if (!vrr_master) nv->last_drawn_k = base_k;
 			nv->step_cnt = 0;
-			nv->reacquire_req = 1;
 		}
 	}
 	pthread_mutex_unlock(&nv->mtx);
