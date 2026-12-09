@@ -24,18 +24,18 @@ public final class StereoConfig {
     private static final Logger LOG = LoggerFactory.getLogger("nv3dvision");
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
 
-    public int schemaVersion = 11;
+    public int schemaVersion = 12;
     public boolean enabled = true;
     public double targetGameFps = 30.0;
     public int seqMode = NativeEmitter.SEQ_ALT;
-    public double emitOverrideHz = 0.0;              /* 0 = crystal-locked 120.00 Hz Alt (60.00 Hz/eye) */
-    public double vrrSyncHz = 0.0;                   /* 0 = native hardware 120.00 Hz VSync (60.00 Hz/eye, zero flicker) */
+    public double emitOverrideHz = 0.0;              /* 0 = 1:1 VBlank->USB lockstep at 100.00 Hz Alt (50.00 Hz/eye) */
+    public double vrrSyncHz = 100.0;                 /* 100.00 Hz VRR Alt (50.00 Hz/eye) + 30.00 FPS/eye in-game */
     public boolean vrrForce = false;                 /* true = skip windowed quantization fallback */
     public int colMode = NativeEmitter.COL_SHUT_1PX; /* 0=Col-Shut1px, 1=Col-Shut2px, 2=Full-Shut */
 
-    /* Dual optically calibrated G70NC profiles (120.00 Hz default, zero xtalk pedestal lift) */
-    public double phaseUs90 = 14250.0;               /* Optional 90 Hz VRR profile */
-    public double shutterUs90 = 2800.0;
+    /* Dual optically calibrated G70NC profiles (100.00 Hz VRR default, zero xtalk pedestal lift) */
+    public double phaseUs90 = 14250.0;               /* 90-100 Hz VRR lock */
+    public double shutterUs90 = 2000.0;              /* Clean settled VA window @ 100 Hz */
     public float xtalk90 = 0.00f;
 
     public double phaseUs = 5000.0;                  /* Verified 120.00 Hz (60.00 Hz/eye) G70NC Col-Shut1px lock */
@@ -166,25 +166,25 @@ public final class StereoConfig {
                         cfg.colMode = NativeEmitter.COL_SHUT_1PX;
                         migrated = true;
                     }
-                    if (cfg.schemaVersion < 11) {
+                    if (cfg.schemaVersion < 12) {
                         cfg.enabled = true;
                         cfg.targetGameFps = 30.0;
                         cfg.seqMode = NativeEmitter.SEQ_ALT;
-                        cfg.vrrSyncHz = 0.0;
+                        cfg.vrrSyncHz = 100.0;
                         cfg.vrrForce = false;
                         cfg.emitOverrideHz = 0.0;
                         cfg.phaseUs = 5000.0;
                         cfg.shutterUs = 1200.0;
                         cfg.xtalk = 0.00f;
                         cfg.phaseUs90 = 14250.0;
-                        cfg.shutterUs90 = 2800.0;
+                        cfg.shutterUs90 = 2000.0;
                         cfg.xtalk90 = 0.00f;
                         cfg.colMode = NativeEmitter.COL_SHUT_1PX;
                         cfg.ipdBlocks = 0.16f;
                         cfg.convergenceBlocks = 2.0f;
                         cfg.swapEyes = true;
                         cfg.hwControls = false;
-                        cfg.schemaVersion = 11;
+                        cfg.schemaVersion = 12;
                         migrated = true;
                     }
                     cfg.clamp();
