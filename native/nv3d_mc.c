@@ -2098,7 +2098,9 @@ void nv3d_wait_pair_boundary(nv3d_ctx *nv, int pair_div)
 	}
 	struct timespec wt;
 	clock_gettime(CLOCK_REALTIME, &wt);
-	wt.tv_nsec += 50000000L; /* 50 ms hard upper bound so render thread never stalls */
+	int64_t wait_ns = (int64_t)pair_div * 25000000LL + 25000000LL;
+	wt.tv_sec += (time_t)(wait_ns / 1000000000LL);
+	wt.tv_nsec += (long)(wait_ns % 1000000000LL);
 	if (wt.tv_nsec >= 1000000000L) { wt.tv_sec++; wt.tv_nsec -= 1000000000L; }
 	while (nv->pair_epoch < target && nv->pres_attached && !nv->pres_stop) {
 		if (pthread_cond_timedwait(&nv->pair_cv, &nv->pair_mtx, &wt) != 0) {

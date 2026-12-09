@@ -24,9 +24,9 @@ public final class StereoConfig {
     private static final Logger LOG = LoggerFactory.getLogger("nv3dvision");
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
 
-    public int schemaVersion = 10;
+    public int schemaVersion = 11;
     public boolean enabled = true;
-    public double targetGameFps = 60.0;
+    public double targetGameFps = 30.0;
     public int seqMode = NativeEmitter.SEQ_ALT;
     public double emitOverrideHz = 0.0;              /* 0 = crystal-locked 120.00 Hz Alt (60.00 Hz/eye) */
     public double vrrSyncHz = 0.0;                   /* 0 = native hardware 120.00 Hz VSync (60.00 Hz/eye, zero flicker) */
@@ -166,9 +166,9 @@ public final class StereoConfig {
                         cfg.colMode = NativeEmitter.COL_SHUT_1PX;
                         migrated = true;
                     }
-                    if (cfg.schemaVersion < 10) {
+                    if (cfg.schemaVersion < 11) {
                         cfg.enabled = true;
-                        cfg.targetGameFps = 60.0;
+                        cfg.targetGameFps = 30.0;
                         cfg.seqMode = NativeEmitter.SEQ_ALT;
                         cfg.vrrSyncHz = 0.0;
                         cfg.vrrForce = false;
@@ -184,7 +184,7 @@ public final class StereoConfig {
                         cfg.convergenceBlocks = 2.0f;
                         cfg.swapEyes = true;
                         cfg.hwControls = false;
-                        cfg.schemaVersion = 10;
+                        cfg.schemaVersion = 11;
                         migrated = true;
                     }
                     cfg.clamp();
