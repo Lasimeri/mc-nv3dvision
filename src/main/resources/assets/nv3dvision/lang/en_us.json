@@ -1,0 +1,14 @@
+{
+  "key.category.nv3dvision.stereo": "NVIDIA 3D Vision 2",
+  "key.nv3dvision.colmode": "Cycle Optical Mode (Col-Shut1px / Col-Shut2px / Full-Shut)",
+  "key.nv3dvision.toggle": "Toggle 3D Vision Stereo",
+  "key.nv3dvision.calcard": "Toggle 4K Col-Masked Optical Calibration Card",
+  "key.nv3dvision.cycleseq": "Cycle Cadence (Auto / Hold-2 / BFI / Alt)",
+  "key.nv3dvision.swapeyes": "Swap Left / Right Eyes",
+  "key.nv3dvision.phase_dec": "Shutter Phase -250 us",
+  "key.nv3dvision.phase_inc": "Shutter Phase +250 us",
+  "key.nv3dvision.shutter_dec": "Shutter Width -100 us",
+  "key.nv3dvision.shutter_inc": "Shutter Width +100 us",
+  "key.nv3dvision.xtalk_dec": "Crosstalk Cancellation -1%",
+  "key.nv3dvision.xtalk_inc": "Crosstalk Cancellation +1%"
+}

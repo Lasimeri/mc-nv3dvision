@@ -1,0 +1,16 @@
+# Build & packaging outputs
+build/
+dist/
+.gradle/
+
+# Compiled binaries and proprietary NVIDIA firmware (NEVER commit)
+*.so
+*.jar
+*.class
+*.fw
+
+# Runtime logs and temporary files
+*.log
+*.jfr
+*.tmp
+*~
