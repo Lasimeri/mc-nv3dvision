@@ -24,7 +24,7 @@ DEPS="$BUILD/deps"
 CLASSES="$BUILD/classes"
 NATIVE_OUT="$CLASSES/assets/nv3dvision/native"
 DIST="$ROOT/dist"
-OUT_JAR="$DIST/nv3dvision-4.6.1+mc26.3.jar"
+OUT_JAR="$DIST/nv3dvision-4.7.0+mc26.3.jar"
 
 mkdir -p "$DEPS" "$CLASSES" "$DIST"
 
@@ -66,7 +66,7 @@ gcc -O3 -march=native -fPIC -shared -Wall -Wextra -Werror \
   -I/usr/include/libusb-1.0 \
   "$ROOT/native/nv3d_mc.c" \
   -o "$NATIVE_OUT/libnv3d_mc.so" \
-  -lusb-1.0 -lEGL -lGL -lm -lpthread -ldl
+  -lusb-1.0 -lEGL -lGL -lwayland-client -lm -lpthread -ldl
 
 # 4b. Optionally compile CUDA + TensorRT 10.13 Depth Anything V2 plugin (never bundled in git)
 NVCC="${NVCC:-/opt/cuda/bin/nvcc}"

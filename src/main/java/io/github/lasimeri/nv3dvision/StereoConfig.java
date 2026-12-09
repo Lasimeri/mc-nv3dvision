@@ -9,7 +9,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Persistent configuration for NVIDIA 3D Vision 2 (P854 + P1431) in Minecraft 26.3 (v4.5.0).
+ * Persistent configuration for NVIDIA 3D Vision 2 (P854 + P1431) in Minecraft 26.3 (v4.7.0).
+ * Since v4.7.0 the display is the master clock: vrrSyncHz = 0 presents one frame per compositor
+ * cycle at the panel's own rate and phase is counted from the measured display instant of the
+ * eye's frame. A vrrSyncHz of 30..180 paces commits on the CPU clock instead; the compositor then
+ * decides when each one is displayed (measured on KWin 6.8.3: 0.7 to 8.0 ms later, varying).
+ * The remaining lines describe the settings as first introduced:
  * Combines:
  *   - Default swapped eye polarity (swapEyes=true, R/L), 90.00 Hz VRR Alt Col-Shut1px
  *     (45.00 Hz/eye switching inside 30-90 Hz, 45.00 Hz full L+R stereo pair sync inside 30-60 Hz,
@@ -24,12 +29,12 @@ public final class StereoConfig {
     private static final Logger LOG = LoggerFactory.getLogger("nv3dvision");
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
 
-    public int schemaVersion = 15;
+    public int schemaVersion = 16;
     public boolean enabled = true;
-    public double targetGameFps = 24.0;              /* Exact 2:1 integer lockstep to 48.00 Hz/eye (96.00 Hz VRR) */
+    public double targetGameFps = 30.0;              /* 2:1 against the per-eye rate of a 120 Hz class mode */
     public int seqMode = NativeEmitter.SEQ_ALT;
     public double emitOverrideHz = 0.0;              /* 0 = VRR-PLL crystal-immune sync (48.00 Hz USB on 96.00 Hz IR) */
-    public double vrrSyncHz = 96.0;                  /* 96.00 Hz VRR Alt (48.00 Hz/eye, 48.00 Hz poll) + 24.00 FPS/eye */
+    public double vrrSyncHz = 0.0;                   /* 0 = display-locked (one frame per compositor cycle); 30..180 = CPU-paced */
     public boolean vrrForce = false;                 /* true = skip windowed quantization fallback */
     public int colMode = NativeEmitter.COL_SHUT_1PX; /* 0=Col-Shut1px, 1=Col-Shut2px, 2=Full-Shut, 3=Full-SBS */
     public int renderMode = NativeEmitter.RENDER_DUAL; /* 0=Dual-Pass, 1=Single-Pass DIBR (GPU Z), 2=DIBR (Depth Anything V2) */
@@ -41,7 +46,7 @@ public final class StereoConfig {
     public double shutterUs90 = 2000.0;              /* Clean settled VA window @ 100 Hz */
     public float xtalk90 = 0.00f;
 
-    public double phaseUs = 5000.0;                  /* Verified 120.00 Hz (60.00 Hz/eye) G70NC Col-Shut1px lock */
+    public double phaseUs = 5600.0;                  /* Window start after the display instant of the eye's frame */
     public double shutterUs = 1200.0;                /* Clean settled VA window @ 120 Hz (zero flash) */
     public float xtalk = 0.00f;                      /* Zero gray/white pedestal lift */
 
@@ -105,7 +110,7 @@ public final class StereoConfig {
             if (emitOverrideHz < 30.0) emitOverrideHz = 30.0;
             if (emitOverrideHz > 180.0) emitOverrideHz = 180.0;
         }
-        if (!Double.isFinite(phaseUs)) phaseUs = 5000.0;
+        if (!Double.isFinite(phaseUs)) phaseUs = 5600.0;
         if (phaseUs < 0.0) phaseUs = 0.0;
         if (phaseUs > 35000.0) phaseUs = 35000.0;
         if (!Double.isFinite(shutterUs)) shutterUs = 1200.0;
@@ -210,6 +215,19 @@ public final class StereoConfig {
                         if (!keepSwap) cfg.swapEyes = true;
                         cfg.hwControls = false;
                         cfg.schemaVersion = 15;
+                        migrated = true;
+                    }
+                    if (cfg.schemaVersion < 16) {
+                        /* v4.7.0: display-locked presentation. The CPU pacer goes off, the game rate
+                         * becomes 30 FPS, and the phase moves to its new reference: measured on this
+                         * pipeline, the swap-time reference of earlier versions ran 16,053 us ahead of
+                         * the display instant, which is two periods minus 621 us, so the same optical
+                         * window is the old value plus about 600 us (arithmetic, to be tuned by eye). */
+                        cfg.vrrSyncHz = 0.0;
+                        cfg.vrrForce = false;
+                        cfg.targetGameFps = 30.0;
+                        cfg.phaseUs += 600.0;
+                        cfg.schemaVersion = 16;
                         migrated = true;
                     }
                     cfg.clamp();

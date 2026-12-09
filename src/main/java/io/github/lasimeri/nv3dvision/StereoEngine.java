@@ -122,6 +122,7 @@ public final class StereoEngine {
     /* Rolling telemetry */
     private final double[] nativeStats = new double[20];
     private final double[] dibrStats = new double[6];
+    private final double[] displayStats = new double[8];
     private final int[] hwInputBuf = new int[3];
     private long lastStatsPollNs = 0L;
     private long rateWindowStartNs = 0L;
@@ -318,6 +319,7 @@ public final class StereoEngine {
             lastStatsPollNs = nowNs;
             NativeEmitter.stats(nativeHandle, nativeStats);
             NativeEmitter.dibrStats(nativeHandle, dibrStats);
+            NativeEmitter.displayStats(nativeHandle, displayStats);
             boolean vrr90Now = isVrrLowRateProfile();
             if (vrr90Now != lastVrr90Active) {
                 lastVrr90Active = vrr90Now;
@@ -704,12 +706,21 @@ public final class StereoEngine {
     public double statDav2Ms()        { return dibrStats[2]; }
     public double statDibrFrames()    { return dibrStats[3]; }
 
+    /* Display clock as measured through wp_presentation feedback */
+    public boolean statFeedbackOk()     { return displayStats[0] > 0.5; }
+    public double statDisplayed()       { return displayStats[1]; }
+    public double statDiscarded()       { return displayStats[2]; }
+    public double statDisplaySteps()    { return displayStats[3]; }
+    public double statDisplayJitterUs() { return displayStats[4]; }
+    public double statDisplayLatencyMs(){ return displayStats[5] * 1e-3; }
+    public double statDisplayHz()       { return displayStats[6] > 100.0 ? 1e6 / displayStats[6] : 0.0; }
+
     public String vrrBadge() {
         return switch (statVrrState()) {
             case NativeEmitter.VRR_LOCKED   -> String.format("VRR %.0fHz", cfg.vrrSyncHz);
             case NativeEmitter.VRR_PROBING  -> String.format("VRR-PROBE %.0fHz", cfg.vrrSyncHz);
             case NativeEmitter.VRR_FALLBACK -> String.format("VSYNC (F11=VRR%.0f)", cfg.vrrSyncHz);
-            default                         -> String.format("FULL %.0fHz", statDispPllHz());
+            default                         -> String.format("DISPLAY-LOCK %.2fHz", statDispPllHz());
         };
     }
 

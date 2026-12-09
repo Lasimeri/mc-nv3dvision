@@ -67,6 +67,7 @@ public abstract class HudStereoMixin {
         double emitHz = eng.statEmitHz();
         String flags = " [" + eng.vrrBadge() + "]";
         if (!eng.isDecoupledAttached()) flags += " [FALLBACK]";
+        else if (!eng.statFeedbackOk()) flags += " [!NO-DISPLAY-FEEDBACK]";
         if (!eng.hasEmitter()) flags += " [NO-USB]";
         else {
             if (!eng.statP1431InSpec()) flags += " [!SUB-SPEC<85Hz]";
@@ -78,7 +79,7 @@ public abstract class HudStereoMixin {
                 ? (eng.statDav2Ready() ? String.format("DIBR-DAv2 %.1fms", eng.statDav2Ms()) : "DIBR-Z(fb)")
                 : "DIBR-Z");
         String line1 = String.format(
-                "NV3D v4.6.1 | %s | %s xt=%.0f%% | Game %.1f/%.0f FPS | Pres %.1f Hz (max %.1fms) | IR %.1f Hz (%.1f/e) [%s]%s",
+                "NV3D v4.7.0 | %s | %s xt=%.0f%% | Game %.1f/%.0f FPS | Pres %.1f Hz (max %.1fms) | IR %.1f Hz (%.1f/e) [%s]%s",
                 rBadge, cfg.colModeName(), cfg.activeXtalk(vrr90) * 100.0f,
                 eng.measuredStereoFps(), cfg.targetGameFps,
                 eng.measuredPresentHz(), eng.presMaxDtMs(),
@@ -95,12 +96,18 @@ public abstract class HudStereoMixin {
                 cfg.calCard ? " [CAL-CARD]" : ""
         );
 
-        int w = Math.max(mc.font.width(line1), mc.font.width(line2)) + 8;
-        gfx.fill(4, 4, 4 + w, 28, 0xA0080C12);
+        String line3 = String.format(
+                "Display %.3f Hz (measured) | jitter %.0f us | commit->display %.1f ms | timeline steps %.0f | discarded %.0f",
+                eng.statDisplayHz(), eng.statDisplayJitterUs(), eng.statDisplayLatencyMs(),
+                eng.statDisplaySteps(), eng.statDiscarded());
+
+        int w = Math.max(Math.max(mc.font.width(line1), mc.font.width(line2)), mc.font.width(line3)) + 8;
+        gfx.fill(4, 4, 4 + w, 38, 0xA0080C12);
         int col1 = !eng.isDecoupledAttached() ? 0xFFFF6666
                 : (eng.statVrrState() == NativeEmitter.VRR_FALLBACK ? 0xFF66E0FF
                 : (eng.hasEmitter() && eng.statP1431InSpec() && eng.statHarmonic() ? 0xFF55FF99 : 0xFFFFCC44));
         gfx.text(mc.font, line1, 8, 7, col1, true);
         gfx.text(mc.font, line2, 8, 17, 0xFFD0E4FF, true);
+        gfx.text(mc.font, line3, 8, 27, eng.statFeedbackOk() ? 0xFFB8F0C8 : 0xFFFF6666, true);
     }
 }

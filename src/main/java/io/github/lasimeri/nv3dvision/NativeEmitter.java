@@ -9,7 +9,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Zero-allocation JNI bridge to libnv3d_mc.so (v4.1.0):
+ * Zero-allocation JNI bridge to libnv3d_mc.so (v4.7.0):
  *   - Decoupled pure-C VRR-wired EGL Col-Shut1px / Col-Shut2px / Full-Shut GLSL 330 Presenter
  *   - Native C FX2LP USB IR Pacer Thread (0955:7003 -> 0955:0007, Dynamic VRR Follower + Z crystal trim)
  */
@@ -210,6 +210,14 @@ public final class NativeEmitter {
         }
     }
 
+    /** out8: feedback usable, presented, discarded, timeline steps, display jitter rms us,
+     *  commit-to-display latency us, display PLL period us, unanswered feedback requests. */
+    public static void displayStats(long handle, double[] out8) {
+        if (loaded && handle != 0L && out8 != null && out8.length >= 8) {
+            nDisplayStats(handle, out8);
+        }
+    }
+
     public static double maxShutterUs(double dispHz, int seq, double emitOverrideHz) {
         if (!loaded) return 6000.0;
         return nMaxShutterUs(dispHz, seq, emitOverrideHz);
@@ -253,6 +261,7 @@ public final class NativeEmitter {
     private static native void nVblankHint(long ptr, long tSwapNs, long slotK);
     private static native void nPollInput(long ptr, int[] out3);
     private static native void nStats(long ptr, double[] out20);
+    private static native void nDisplayStats(long ptr, double[] out8);
     private static native double nMaxShutterUs(double dispHz, int seq, double emitOverrideHz);
     private static native void nWaitPairBoundary(long ptr, int pairDiv);
     private static native void nClose(long ptr);

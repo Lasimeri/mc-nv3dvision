@@ -20,7 +20,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Fabric 26.3 client initializer for NVIDIA 3D Vision 2 (v4.1.0).
+ * Fabric 26.3 client initializer for NVIDIA 3D Vision 2 (v4.7.0).
  * Wires VRR-locked 3D sync, Col-Shut1px, NVIDIA Developer Guide stereo controls, and /stereo3d commands.
  */
 public final class Nv3dVisionClient implements ClientModInitializer {
@@ -73,7 +73,7 @@ public final class Nv3dVisionClient implements ClientModInitializer {
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
                 registerCommands(dispatcher));
 
-        LOG.info("[nv3dvision] Initialized v4.6.1 (48.00 Hz USB poll / 96.00 Hz VRR switching = 48.00 Hz/eye + exact 2:1 VBlank-locked 24.00 FPS/eye | Dual, DIBR-Z, DIBR-DAv2 & Full-SBS)");
+        LOG.info("[nv3dvision] Initialized v4.7.0 (display-locked: one frame per compositor cycle, emitter and eye parity driven by wp_presentation display instants | Dual, DIBR-Z, DIBR-DAv2 & Full-SBS)");
     }
 
     private static void onClientTick(Minecraft mc) {
@@ -229,16 +229,16 @@ public final class Nv3dVisionClient implements ClientModInitializer {
                             eng.config().vrrSyncHz = 0.0;
                             eng.config().vrrForce = false;
                             eng.markConfigDirtyAndSave();
-                            ctx.getSource().sendFeedback(Component.literal("[NV3D] VRR Pacer OFF (running native panel VSync + Dynamic VRR Follower)"));
+                            ctx.getSource().sendFeedback(Component.literal("[NV3D] Display-locked: one frame per compositor cycle (CPU pacer off)"));
                             return 1;
                         }))
                         .then(ClientCommands.literal("auto").executes(ctx -> {
                             StereoEngine eng = StereoEngine.get();
-                            eng.config().vrrSyncHz = 96.0;
+                            eng.config().vrrSyncHz = 0.0;
                             eng.config().vrrForce = false;
-                            eng.config().targetGameFps = 24.0;
+                            eng.config().targetGameFps = 30.0;
                             eng.markConfigDirtyAndSave();
-                            ctx.getSource().sendFeedback(Component.literal("[NV3D] VRR Pacer AUTO 96.00 Hz (48.00 Hz poll / 48.00 Hz/eye + exact 2:1 24.00 FPS/eye)"));
+                            ctx.getSource().sendFeedback(Component.literal("[NV3D] AUTO = display-locked: one frame per compositor cycle at the panel's own rate, 30.00 FPS game"));
                             return 1;
                         }))
                         .then(ClientCommands.literal("force")
@@ -261,7 +261,7 @@ public final class Nv3dVisionClient implements ClientModInitializer {
                                     eng.config().vrrForce = false;
                                     eng.markConfigDirtyAndSave();
                                     ctx.getSource().sendFeedback(Component.literal(
-                                            String.format("[NV3D] VRR Pacer target set to %.2f Hz (%.2f Hz/eye Alt, auto-probing VRR lock)", hz, hz * 0.5)));
+                                            String.format("[NV3D] VRR Pacer target set to %.2f Hz (%.2f Hz/eye Alt, CPU-paced: the compositor sets the display intervals, expect jitter)", hz, hz * 0.5)));
                                     return 1;
                                 })))
                 .then(ClientCommands.literal("eye-hz")
@@ -544,7 +544,7 @@ public final class Nv3dVisionClient implements ClientModInitializer {
                         ? (eng.statDav2Ready() ? String.format(",DAv2=%.1fms", eng.statDav2Ms()) : ",DAv2=fallback-Z")
                         : "");
         src.sendFeedback(Component.literal(String.format(
-                "[NV3D v4.6.1 VRR-PLL] %s [%s] (%s | %s xt=%.0f%%) | Game %.2f/%.0f FPS | Pres %.2f Hz (max %.1fms) | PLL %.2f Hz | IR %.2f Hz (%.2f/e) [%s%s%s] | USB %.1fus (sent %.0f err %.0f rea %.0f jit %.1fus) | Sep=%.2f%% IPD=%.3f Conv=%.1f Ph=%.0f Sh=%.0f %s 3DX=%s Hand3D=%s",
+                "[NV3D v4.7.0] %s [%s] (%s | %s xt=%.0f%%) | Game %.2f/%.0f FPS | Pres %.2f Hz (max %.1fms) | PLL %.2f Hz | IR %.2f Hz (%.2f/e) [%s%s%s] | USB %.1fus (sent %.0f err %.0f rea %.0f jit %.1fus) | Sep=%.2f%% IPD=%.3f Conv=%.1f Ph=%.0f Sh=%.0f %s 3DX=%s Hand3D=%s | Display %.3f Hz (measured%s) jitter %.0fus commit->display %.1fms steps %.0f discarded %.0f",
                 cfg.enabled ? (eng.isDecoupledAttached() ? "DECOUPLED" : "FALLBACK") : "OFF",
                 eng.vrrBadge(),
                 cfg.colModeName(), dibrInfo, cfg.activeXtalk(vrr90) * 100.0f,
@@ -558,7 +558,9 @@ public final class Nv3dVisionClient implements ClientModInitializer {
                 cfg.activePhaseUs(vrr90), eng.statEffShutterUs(),
                 cfg.swapEyes ? "R/L" : "L/R",
                 cfg.crosshair3d ? "ON" : "OFF",
-                cfg.handStereo ? "ON" : "OFF"
+                cfg.handStereo ? "ON" : "OFF",
+                eng.statDisplayHz(), eng.statFeedbackOk() ? "" : ", NO FEEDBACK: swap-time fallback",
+                eng.statDisplayJitterUs(), eng.statDisplayLatencyMs(), eng.statDisplaySteps(), eng.statDiscarded()
         )));
     }
 }

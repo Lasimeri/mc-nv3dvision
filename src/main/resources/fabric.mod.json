@@ -1,9 +1,9 @@
 {
   "schemaVersion": 1,
   "id": "nv3dvision",
-  "version": "4.6.1+mc26.3",
+  "version": "4.7.0+mc26.3",
   "name": "NVIDIA 3D Vision 2 Stereo",
-  "description": "True 3-thread jitter-free VRR-PLL 96.00 Hz switching (48.00 Hz/eye, 48.00 Hz crystal-immune USB poll) + exact 2:1 VBlank-locked 24.00 FPS/eye gameplay | Dual-Pass, DIBR-Z, Depth Anything V2 TRT FP16, temporal depth stabilization, occlusion inpainting & Full-SBS (3840x1080).",
+  "description": "Stereoscopic 3D for NVIDIA 3D Vision 2 glasses. The display is the master clock: one frame per compositor cycle, emitter timing and eye parity driven by the measured display instant of every frame (wp_presentation). Dual-pass, DIBR-Z, Depth Anything V2 and Full-SBS rendering.",
   "authors": ["lasimeri"],
   "license": "MIT",
   "environment": "client",

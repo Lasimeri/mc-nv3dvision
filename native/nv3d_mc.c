@@ -1,22 +1,32 @@
-/* nv3d_mc.c (v4.5.7): True 3-Thread Decoupled Jitter-Free VRR-PLL EGL (HIGH prio) + Col-Shut1px GLSL 330 Core
- * + libusb-1.0 + JNI Driver for Minecraft 26.3 NVIDIA 3D Vision 2 (P854 0955:7003->0955:0007 + P1431).
+/* nv3d_mc.c (v4.7.0): 3-thread decoupled EGL presenter + Col-Shut1px GLSL 330 Core + libusb-1.0
+ * + JNI driver for Minecraft 26.3 NVIDIA 3D Vision 2 (P854 0955:7003->0955:0007 + P1431).
  *
- * Thread 1 (Minecraft Render thread, 30.00 FPS/eye, surfaceless EGL_NO_SURFACE):
+ * The master clock is the DISPLAY, observed, never assumed. Every commit carries a
+ * wp_presentation feedback request; the compositor answers with the instant that frame reached
+ * the panel (kernel page-flip completion). Those instants drive the emitter PLL and define
+ * which time slot each eye's image occupies. Measured on KWin 6.8.3 / NVIDIA 620.73 (2026-12-09,
+ * tools/swapprobe.c): the instant a client calls eglSwapBuffers says nothing reliable about
+ * the display instant (compositing adds 0.7 to 8.0 ms under variable refresh, drifting and
+ * different per eye), so a sync derived from swap times goes in and out of phase.
+ * NV3D_NO_FEEDBACK=1 disables display feedback, forcing the swap-time path for bisection.
+ *
+ * Thread 1 (Minecraft Render thread, surfaceless EGL_NO_SURFACE):
  *   Renders Left & Right eyes offscreen into triple-buffered RenderPearl GL textures and calls
- *   nv3d_presenter_publish() which inserts a GLsync fence + glFlush() and returns immediately.
- *   Even multi-second chunk loads, Iris shader compiles, or GC pauses NEVER stall 3D sync.
+ *   nv3d_presenter_publish(), which inserts a GLsync fence + glFlush() and returns immediately.
+ *   Chunk loads, shader compiles and GC pauses do not stall the display or the emitter.
  *
- * Thread 2 (nv3d_present_thread, pure C, SCHED_RR prio 15, EGL_CONTEXT_PRIORITY_HIGH_IMG):
- *   Drives jitter-free VRR presentation (default 96.00 Hz = 48.00 Hz/eye, zero-whiplash stepped
- *   TIMER_ABSTIME + x86 pause pacer, strictly sequential L->R->L->R slot_k parity under VRR so
- *   display eye selection can NEVER skip or invert!). Automatically probes KWin VRR lock vs
- *   windowed quantization fallback.
+ * Thread 2 (nv3d_present_thread, SCHED_RR prio 15, EGL_CONTEXT_PRIORITY_HIGH_IMG):
+ *   Presents one frame per compositor cycle (default) with strictly alternating eyes, or paces
+ *   commits on the CPU clock when a VRR target is set (the display then shows them at intervals
+ *   the compositor chooses). Requests presentation feedback per commit and feeds each answer to
+ *   nv3d_display_hint().
  *
- * Thread 3 (nv3d_pacer, pure C, SCHED_RR prio 20, Type-II PLL CLOCK_MONOTONIC stepped pacer):
- *   Locks to Thread 2's VRR vblanks via critically damped Type-II PLL (alpha=0.03, beta=0.00022,
- *   zeta=1.01 -> 33x Wayland IPC jitter attenuation) + FX2LP 0x04E1..0x0570 period-adaptation
- *   immunity (poll_div=2 -> 48.00 Hz USB 0xAA sync on 96.00 Hz switching, locking RCAP2L/H to
- *   crystal-exact Z with ZERO spurious 0x140D reacquires and ZERO eye-selection swaps!).
+ * Thread 3 (nv3d_pacer, SCHED_RR prio 20):
+ *   Sends the 0xAA sync packets on the display PLL's timeline, decimated to 30..60 Hz so the
+ *   FX2LP Timer 2 free-runs at Z (no period adaptation) and each packet is a phase nudge. The
+ *   firmware clamps those nudges to 5.33 us after 64 packets, so every confirmed step of the
+ *   display timeline rewrites the timing block (routine 0x140D: unclamped acquisition, commanded
+ *   eye applied) instead of leaving the firmware to slew for seconds.
  */
 #define _GNU_SOURCE
 #include <EGL/egl.h>
@@ -24,7 +34,9 @@
 #include <dlfcn.h>
 #include <jni.h>
 #include <libusb.h>
+#include <link.h>
 #include <math.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdint.h>
@@ -33,6 +45,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <wayland-client.h>
 
 /* Core GL 3.3 function pointers loaded dynamically via eglGetProcAddress */
 typedef GLsync (*pfn_glFenceSync)(GLenum, GLbitfield);
@@ -968,6 +981,83 @@ static const double PLL_ALPHA      = 0.03;
 static const double PLL_BETA       = 0.00022;
 static const double PLL_OUTLIER_US = 2200.0;
 
+/* Display PLL (input: wp_presentation instants, kernel flip timestamps with tens of us of
+ * jitter at the native rate, so the phase gain can be 2.7x the swap-time loop's). A deviation
+ * above the step threshold that repeats on consecutive frames is a real move of the display
+ * timeline (a late flip under variable refresh shifts every later flip; a missed vblank shifts
+ * them by a whole period): the PLL re-anchors on the measured instant and the emitter
+ * reacquires. One frame per compositor cycle: threshold 0.2 period, 2 frames. CPU-paced
+ * commits scatter by milliseconds around their grid, so that mode keeps 2200 us and 4 frames. */
+static const double DPLL_ALPHA           = 0.08;
+static const double DPLL_BETA            = 0.0016;   /* alpha^2 / 4: critically damped */
+static const double DPLL_STEP_FRAC       = 0.20;
+static const int    DPLL_CONFIRM_NATIVE  = 2;
+static const int    DPLL_CONFIRM_PACED   = 4;
+static const double DPLL_STEP_MATCH_US   = 400.0;
+
+/* ---- wp_presentation (stable presentation-time protocol), declared by hand so the build
+ *      needs libwayland-client only (no wayland-protocols, no wayland-scanner) ---- */
+
+static const struct wl_interface nv3d_wp_feedback_interface;
+
+static const struct wl_interface *nv3d_wp_types[] = {
+	NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+	&wl_surface_interface, &nv3d_wp_feedback_interface,
+	&wl_output_interface,
+};
+
+static const struct wl_message nv3d_wp_presentation_requests[] = {
+	{ "destroy", "", nv3d_wp_types + 0 },
+	{ "feedback", "on", nv3d_wp_types + 7 },
+};
+
+static const struct wl_message nv3d_wp_presentation_events[] = {
+	{ "clock_id", "u", nv3d_wp_types + 0 },
+};
+
+static const struct wl_interface nv3d_wp_presentation_interface = {
+	"wp_presentation", 1, 2, nv3d_wp_presentation_requests, 1, nv3d_wp_presentation_events,
+};
+
+static const struct wl_message nv3d_wp_feedback_events[] = {
+	{ "sync_output", "o", nv3d_wp_types + 9 },
+	{ "presented", "uuuuuuu", nv3d_wp_types + 0 },
+	{ "discarded", "", nv3d_wp_types + 0 },
+};
+
+static const struct wl_interface nv3d_wp_feedback_interface = {
+	"wp_presentation_feedback", 1, 0, NULL, 3, nv3d_wp_feedback_events,
+};
+
+enum { NV3D_WP_PRESENTATION_FEEDBACK = 1, NV3D_FB_RING = 64 };
+
+/* Display timeline events that reacquire the emitter, kept in a ring for nv3d_display_steps(). */
+enum {
+	NV3D_STEP_FIRST_LOCK    = 1,
+	NV3D_STEP_SLOT_RESTART  = 2,
+	NV3D_STEP_RATE_ADOPTED  = 3,
+	NV3D_STEP_CONFIRMED     = 4,
+	NV3D_STEP_RING          = 16,
+	NV3D_STEP_PRINT_GAP_US  = 250000,
+};
+
+typedef struct {
+	double t_us;     /* display instant that decided the event (CLOCK_MONOTONIC us) */
+	int64_t slot;
+	double err_us;   /* deviation that triggered it: 0, period change, or step error */
+	int kind;        /* NV3D_STEP_* */
+} nv3d_step_ev;
+
+struct nv3d_ctx;
+
+/* One commit awaiting its presentation feedback (presenter thread only). */
+typedef struct {
+	struct nv3d_ctx *nv;
+	struct wl_proxy *fb;
+	int64_t slot_k;
+	double t_commit_us;
+} nv3d_fb_slot;
+
 typedef struct {
 	uint8_t div;
 	uint8_t cycle;
@@ -1049,11 +1139,31 @@ typedef struct nv3d_ctx {
 	int64_t ov_k;
 	double ov_t0_us;
 
-	/* Hardware VBlank -> USB IR 1:1 Lockstep mailbox (signaled by Thread 2 on eglSwapBuffers) */
-	int lockstep_pending;
-	int64_t lockstep_k;
-	int lockstep_eye;
-	double lockstep_t_us;
+	/* Display truth: wp_presentation feedback. The Wayland objects and the ring belong to the
+	 * presenter thread (set up and torn down on the render thread while no presenter runs). */
+	struct wl_display *wl_dpy;
+	struct wl_surface *wl_surf;
+	struct wl_event_queue *wl_queue;
+	struct wl_proxy *wp_pres;
+	uint32_t pres_clock_id;
+	int fb_ok;               /* feedback usable: wp_presentation bound, clock is CLOCK_MONOTONIC */
+	double fb_paced_hz;      /* > 0 while the presenter paces commits on the CPU clock */
+	uint32_t fb_head;
+	nv3d_fb_slot fb_ring[NV3D_FB_RING];
+
+	/* Display PLL state and telemetry (protected by mtx) */
+	int fb_locked;           /* k_ref / t_ref_us were anchored by a display instant */
+	int64_t fb_prev_k;       /* slot of the previous presented frame */
+	uint64_t fb_presented;
+	uint64_t fb_discarded;
+	uint64_t fb_unanswered;
+	uint64_t fb_steps;       /* confirmed display timeline steps (each one reacquires the emitter) */
+	double fb_err_sq_ema;    /* squared deviation of display instants from the PLL, us^2 */
+	double fb_latency_us;    /* commit to display, EMA */
+	nv3d_step_ev fb_ev[NV3D_STEP_RING];
+	uint64_t fb_ev_total;    /* events ever recorded; fb_ev[(total - 1) % RING] is the newest */
+	double fb_ev_print_us;   /* CLOCK_MONOTONIC of the last printed event line */
+	uint64_t fb_ev_unprinted; /* events suppressed by the print rate limit since that line */
 
 	/* Left-eye VBlank pair boundary mailbox (locks Thread 1 60/30 FPS stereo pairs to Thread 2) */
 	pthread_mutex_t pair_mtx;
@@ -1771,8 +1881,375 @@ static void nv3d_ensure_dav2_started(nv3d_ctx *nv)
 
 /* Forward declarations for presenter thread */
 int64_t nv3d_predict_slot_packed(nv3d_ctx *nv, int64_t t_now_ns);
-static int64_t nv3d_next_vrr_slot_packed(nv3d_ctx *nv);
+static int64_t nv3d_next_slot_packed(nv3d_ctx *nv);
 void nv3d_vblank_hint(nv3d_ctx *nv, int64_t t_swap_ns, int64_t slot_k);
+
+/* ---- Display clock: wp_presentation feedback -> PLL ---- */
+
+/* Long-baseline period estimate: time from an anchor divided by the whole periods since
+ * (mtx held). It feeds the FX2LP Z trim, so it must never be taken from a short span. */
+static void nv3d_crystal_sample(nv3d_ctx *nv, double ts, double p_nom, double tol)
+{
+	if (nv->crystal_n == 0u) {
+		nv->crystal_t0_us = ts;
+		nv->crystal_k0 = nv->k_ref;
+		nv->crystal_n = 1u;
+		return;
+	}
+	int64_t span_k = nv->k_ref - nv->crystal_k0;
+	if (span_k < 1) return;
+	double span_p = (ts - nv->crystal_t0_us) / (double)span_k;
+	if (span_p > p_nom * (1.0 - tol) && span_p < p_nom * (1.0 + tol)) {
+		nv->crystal_n++;
+		if (nv->crystal_n <= 240u) nv->crystal_period_us = span_p;
+		else nv->crystal_period_us += 0.005 * (span_p - nv->crystal_period_us);
+	}
+}
+
+/* The timeline stepped at (ts, k): the old baseline no longer measures the period (mtx held).
+ * A converged estimate (slow EMA stage) survives with a new anchor; a young one restarts. */
+static void nv3d_crystal_reanchor(nv3d_ctx *nv, double ts, int64_t k)
+{
+	if (nv->crystal_n > 240u) {
+		nv->crystal_t0_us = ts;
+		nv->crystal_k0 = k;
+	} else {
+		nv->crystal_n = 0u;
+	}
+}
+
+static const char *const nv3d_step_names[5] = { "none", "first lock", "slot count restart", "rate adopted", "confirmed step" };
+
+/* Record one timeline event in the ring (caller holds mtx). Returns 1 when the caller must print
+ * it after releasing mtx, with *unprinted = events the rate limit suppressed before it. */
+static int nv3d_step_record(nv3d_ctx *nv, int kind, double t_us, int64_t slot, double err_us, uint64_t *unprinted)
+{
+	nv->fb_ev[nv->fb_ev_total++ & (uint64_t)(NV3D_STEP_RING - 1)] = (nv3d_step_ev){ t_us, slot, err_us, kind };
+	if (kind == NV3D_STEP_FIRST_LOCK) return 0;
+	double now = now_us();
+	if (nv->fb_ev_print_us > 0.0 && now - nv->fb_ev_print_us < (double)NV3D_STEP_PRINT_GAP_US) {
+		nv->fb_ev_unprinted++;
+		return 0;
+	}
+	nv->fb_ev_print_us = now;
+	*unprinted = nv->fb_ev_unprinted;
+	nv->fb_ev_unprinted = 0;
+	return 1;
+}
+
+/* The frame committed for slot_k reached the display at t_disp_us (CLOCK_MONOTONIC).
+ * Slots count commits, and eyes alternate per commit, so slot parity is content parity: anchoring
+ * (k_ref, t_ref_us) on a measured display instant keeps the emitter's eye tied to the image
+ * that is on the panel through any late flip, missed vblank or discarded commit.
+ * Runs on the presenter thread (from the feedback dispatch). */
+static void nv3d_display_hint(nv3d_ctx *nv, int64_t slot_k, double t_disp_us, double t_commit_us)
+{
+	int paced = nv->fb_paced_hz >= 30.0;
+	int ev_print = 0, ev_kind = 0;
+	double ev_err = 0.0, ev_period = 0.0;
+	uint64_t ev_skip = 0;
+	pthread_mutex_lock(&nv->mtx);
+	nv->fb_presented++;
+	double lat = t_disp_us - t_commit_us;
+	nv->fb_latency_us = nv->fb_latency_us > 0.0 ? nv->fb_latency_us + 0.05 * (lat - nv->fb_latency_us) : lat;
+
+	int64_t dk = slot_k - nv->k_ref;
+	if (!nv->pll_locked || !nv->fb_locked || dk < 1 || dk > 64) {
+		/* First display instant of this epoch, or the slot count restarted: anchor on it. */
+		if (!nv->fb_locked) {
+			double p0 = paced ? (1e6 / nv->fb_paced_hz) : (1e6 / nv->req_disp_hz);
+			nv->disp_period_us = p0;
+			nv->track_nom_period_us = p0;
+			nv->crystal_period_us = p0;
+			nv->crystal_n = 0u;
+			nv->vrr_dt_ema_us = 0.0;
+			nv->vrr_rate_cnt = 0;
+			ev_kind = NV3D_STEP_FIRST_LOCK;
+		} else {
+			nv3d_crystal_reanchor(nv, t_disp_us, slot_k);
+			nv->fb_steps++;
+			ev_kind = NV3D_STEP_SLOT_RESTART;
+		}
+		nv->t_ref_us = t_disp_us;
+		nv->k_ref = slot_k;
+		nv->prev_raw_swap_us = t_disp_us;
+		nv->fb_prev_k = slot_k;
+		nv->step_cnt = 0;
+		nv->pll_locked = 1;
+		nv->fb_locked = 1;
+		nv->reacquire_req = 1;
+		ev_print = nv3d_step_record(nv, ev_kind, t_disp_us, slot_k, 0.0, &ev_skip);
+		goto out;
+	}
+
+	/* Native rate follower: the mode's real refresh rate is whatever the panel does (measured
+	 * 119.944 Hz on a mode reported as 119.88 Hz), and a mode change arrives without notice.
+	 * Twelve consecutive consistent intervals more than 3% off the PLL period replace it. */
+	if (!paced && slot_k == nv->fb_prev_k + 1 && nv->prev_raw_swap_us > 0.0) {
+		double d = t_disp_us - nv->prev_raw_swap_us;
+		if (d >= 4000.0 && d <= 35000.0) {
+			if (nv->vrr_dt_ema_us <= 0.0 || fabs(d - nv->vrr_dt_ema_us) > 650.0) {
+				nv->vrr_dt_ema_us = d;
+				nv->vrr_rate_cnt = 1;
+			} else {
+				nv->vrr_dt_ema_us += 0.25 * (d - nv->vrr_dt_ema_us);
+				nv->vrr_rate_cnt++;
+			}
+			if (nv->vrr_rate_cnt >= 12 && fabs(nv->vrr_dt_ema_us - nv->disp_period_us) > 0.03 * nv->disp_period_us) {
+				ev_err = nv->vrr_dt_ema_us - nv->disp_period_us;
+				nv->disp_period_us = nv->vrr_dt_ema_us;
+				nv->track_nom_period_us = nv->vrr_dt_ema_us;
+				nv->crystal_period_us = nv->vrr_dt_ema_us;
+				nv->crystal_n = 0u;
+				nv->last_z_trim_us = 0.0;
+				nv->t_ref_us = t_disp_us;
+				nv->k_ref = slot_k;
+				nv->prev_raw_swap_us = t_disp_us;
+				nv->fb_prev_k = slot_k;
+				nv->step_cnt = 0;
+				nv->vrr_rate_cnt = 0;
+				nv->reacquire_req = 1;
+				nv->fb_steps++;
+				ev_kind = NV3D_STEP_RATE_ADOPTED;
+				ev_print = nv3d_step_record(nv, ev_kind, t_disp_us, slot_k, ev_err, &ev_skip);
+				goto out;
+			}
+		} else {
+			nv->vrr_rate_cnt = 0;
+		}
+	}
+	nv->prev_raw_swap_us = t_disp_us;
+	nv->fb_prev_k = slot_k;
+
+	double p_nom = paced ? (1e6 / nv->fb_paced_hz)
+	               : (nv->track_nom_period_us > 100.0 ? nv->track_nom_period_us : (1e6 / nv->req_disp_hz));
+	double p = nv->disp_period_us;
+	double t_pred = nv->t_ref_us + (double)dk * p;
+	double err = t_disp_us - t_pred;
+	double step_thr = paced ? PLL_OUTLIER_US : DPLL_STEP_FRAC * p;
+	if (fabs(err) < step_thr) {
+		nv->step_cnt = 0;
+		nv->t_ref_us = t_pred + (paced ? PLL_ALPHA : DPLL_ALPHA) * err;
+		nv->k_ref = slot_k;
+		nv->fb_err_sq_ema = nv->fb_err_sq_ema > 0.0 ? 0.98 * nv->fb_err_sq_ema + 0.02 * err * err : err * err;
+		if (dk == 1) {
+			double np = p + (paced ? PLL_BETA : DPLL_BETA) * err;
+			if (np < p_nom * 0.9950) np = p_nom * 0.9950;
+			if (np > p_nom * 1.0050) np = p_nom * 1.0050;
+			nv->disp_period_us = np;
+			if (fabs(err) < 1200.0) nv3d_crystal_sample(nv, t_disp_us, p_nom, 0.0060);
+		}
+	} else {
+		if (nv->step_cnt > 0 && fabs(err - nv->step_err_us) < DPLL_STEP_MATCH_US) nv->step_cnt++;
+		else { nv->step_cnt = 1; nv->step_err_us = err; }
+		if (nv->step_cnt >= (paced ? DPLL_CONFIRM_PACED : DPLL_CONFIRM_NATIVE)) {
+			nv->t_ref_us = t_disp_us;
+			nv->k_ref = slot_k;
+			nv->step_cnt = 0;
+			nv3d_crystal_reanchor(nv, t_disp_us, slot_k);
+			nv->reacquire_req = 1;
+			nv->fb_steps++;
+			ev_kind = NV3D_STEP_CONFIRMED;
+			ev_err = err;
+			ev_print = nv3d_step_record(nv, ev_kind, t_disp_us, slot_k, ev_err, &ev_skip);
+		}
+	}
+out:
+	ev_period = nv->disp_period_us;
+	pthread_mutex_unlock(&nv->mtx);
+	if (ev_print) {
+		char tail[48] = "";
+		if (ev_skip) snprintf(tail, sizeof tail, " (+%llu not printed)", (unsigned long long)ev_skip);
+		fprintf(stderr, "[nv3d_mc] display step: %s, deviation %+.1f us, slot %lld, period %.3f us%s\n",
+		        nv3d_step_names[ev_kind], ev_err, (long long)slot_k, ev_period, tail);
+	}
+}
+
+static void nv3d_fb_sync_output(void *data, struct wl_proxy *fb, struct wl_output *out)
+{
+	(void)data; (void)fb; (void)out;
+}
+
+static void nv3d_fb_presented(void *data, struct wl_proxy *fb, uint32_t sec_hi, uint32_t sec_lo,
+                              uint32_t nsec, uint32_t refresh, uint32_t seq_hi, uint32_t seq_lo, uint32_t flags)
+{
+	(void)refresh; (void)seq_hi; (void)seq_lo; (void)flags;
+	nv3d_fb_slot *s = (nv3d_fb_slot *)data;
+	double t_us = (double)(((uint64_t)sec_hi << 32) | sec_lo) * 1e6 + (double)nsec * 1e-3;
+	s->fb = NULL;
+	wl_proxy_destroy(fb);
+	nv3d_display_hint(s->nv, s->slot_k, t_us, s->t_commit_us);
+}
+
+static void nv3d_fb_discarded(void *data, struct wl_proxy *fb)
+{
+	nv3d_fb_slot *s = (nv3d_fb_slot *)data;
+	s->fb = NULL;
+	wl_proxy_destroy(fb);
+	pthread_mutex_lock(&s->nv->mtx);
+	s->nv->fb_discarded++;
+	pthread_mutex_unlock(&s->nv->mtx);
+}
+
+static const struct {
+	void (*sync_output)(void *, struct wl_proxy *, struct wl_output *);
+	void (*presented)(void *, struct wl_proxy *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+	void (*discarded)(void *, struct wl_proxy *);
+} nv3d_fb_listener = { nv3d_fb_sync_output, nv3d_fb_presented, nv3d_fb_discarded };
+
+static void nv3d_wp_clock_id(void *data, struct wl_proxy *pres, uint32_t clk)
+{
+	(void)pres;
+	((nv3d_ctx *)data)->pres_clock_id = clk;
+}
+
+static const struct {
+	void (*clock_id)(void *, struct wl_proxy *, uint32_t);
+} nv3d_wp_listener = { nv3d_wp_clock_id };
+
+static void nv3d_reg_global(void *data, struct wl_registry *reg, uint32_t name, const char *iface, uint32_t version)
+{
+	(void)version;
+	nv3d_ctx *nv = (nv3d_ctx *)data;
+	if (!nv->wp_pres && strcmp(iface, "wp_presentation") == 0) {
+		nv->wp_pres = (struct wl_proxy *)wl_registry_bind(reg, name, &nv3d_wp_presentation_interface, 1);
+		if (nv->wp_pres) wl_proxy_add_listener(nv->wp_pres, (void (**)(void))&nv3d_wp_listener, nv);
+	}
+}
+
+static void nv3d_reg_global_remove(void *data, struct wl_registry *reg, uint32_t name)
+{
+	(void)data; (void)reg; (void)name;
+}
+
+static const struct wl_registry_listener nv3d_reg_listener = { nv3d_reg_global, nv3d_reg_global_remove };
+
+static int nv3d_find_sdl3(struct dl_phdr_info *info, size_t size, void *data)
+{
+	(void)size;
+	char *path = (char *)data;
+	if (info->dlpi_name && strstr(info->dlpi_name, "libSDL3")) {
+		snprintf(path, 512, "%s", info->dlpi_name);
+		return 1;
+	}
+	return 0;
+}
+
+/* Resolve the wl_display and wl_surface of the window whose GL context is current on this
+ * thread (through the already loaded SDL3, whatever copy the launcher uses), bind
+ * wp_presentation on a private event queue and require its clock to be CLOCK_MONOTONIC.
+ * Returns 1 when display feedback is usable. Render thread, before the presenter starts.
+ * NV3D_NO_FEEDBACK=1 returns 0 at once, before SDL or Wayland is touched. */
+static int nv3d_fb_setup(nv3d_ctx *nv)
+{
+	const char *no_fb = getenv("NV3D_NO_FEEDBACK");
+	if (no_fb && no_fb[0] == '1') {
+		fprintf(stderr, "[nv3d_mc] display feedback: disabled by NV3D_NO_FEEDBACK=1\n");
+		return 0;
+	}
+	char sdl_path[512] = "";
+	dl_iterate_phdr(nv3d_find_sdl3, sdl_path);
+	if (!sdl_path[0]) {
+		fprintf(stderr, "[nv3d_mc] display feedback: no SDL3 library is loaded in this process\n");
+		return 0;
+	}
+	void *sdl = dlopen(sdl_path, RTLD_NOLOAD | RTLD_LAZY);
+	if (!sdl) {
+		fprintf(stderr, "[nv3d_mc] display feedback: cannot reopen %s: %s\n", sdl_path, dlerror());
+		return 0;
+	}
+	void *(*get_window)(void) = (void *(*)(void))dlsym(sdl, "SDL_GL_GetCurrentWindow");
+	uint32_t (*get_props)(void *) = (uint32_t (*)(void *))dlsym(sdl, "SDL_GetWindowProperties");
+	void *(*get_ptr)(uint32_t, const char *, void *) =
+		(void *(*)(uint32_t, const char *, void *))dlsym(sdl, "SDL_GetPointerProperty");
+	void *win = (get_window && get_props && get_ptr) ? get_window() : NULL;
+	uint32_t props = win ? get_props(win) : 0u;
+	struct wl_display *dpy = props ? (struct wl_display *)get_ptr(props, "SDL.window.wayland.display", NULL) : NULL;
+	struct wl_surface *surf = props ? (struct wl_surface *)get_ptr(props, "SDL.window.wayland.surface", NULL) : NULL;
+	dlclose(sdl);
+	if (!dpy || !surf) {
+		fprintf(stderr, "[nv3d_mc] display feedback: no Wayland surface behind the current GL window (%s)\n", sdl_path);
+		return 0;
+	}
+
+	nv->wl_dpy = dpy;
+	nv->wl_surf = surf;
+	nv->wl_queue = wl_display_create_queue(dpy);
+	nv->wp_pres = NULL;
+	nv->pres_clock_id = 0xFFFFFFFFu;
+	struct wl_display *wrapped = (struct wl_display *)wl_proxy_create_wrapper(dpy);
+	wl_proxy_set_queue((struct wl_proxy *)wrapped, nv->wl_queue);
+	struct wl_registry *reg = wl_display_get_registry(wrapped);
+	wl_proxy_wrapper_destroy(wrapped);
+	wl_registry_add_listener(reg, &nv3d_reg_listener, nv);
+	wl_display_roundtrip_queue(dpy, nv->wl_queue);
+	wl_display_roundtrip_queue(dpy, nv->wl_queue);
+	wl_registry_destroy(reg);
+	if (!nv->wp_pres || nv->pres_clock_id != (uint32_t)CLOCK_MONOTONIC) {
+		fprintf(stderr, "[nv3d_mc] display feedback: wp_presentation %s (clock id %u, need %d)\n",
+		        nv->wp_pres ? "uses another clock" : "is not offered by the compositor",
+		        nv->pres_clock_id, (int)CLOCK_MONOTONIC);
+		if (nv->wp_pres) wl_proxy_destroy(nv->wp_pres);
+		wl_event_queue_destroy(nv->wl_queue);
+		nv->wp_pres = NULL;
+		nv->wl_queue = NULL;
+		return 0;
+	}
+	memset(nv->fb_ring, 0, sizeof nv->fb_ring);
+	nv->fb_head = 0u;
+	return 1;
+}
+
+/* Render thread, after the presenter thread has been joined. */
+static void nv3d_fb_teardown(nv3d_ctx *nv)
+{
+	if (!nv->wl_queue) return;
+	for (int i = 0; i < NV3D_FB_RING; i++) {
+		if (nv->fb_ring[i].fb) {
+			wl_proxy_destroy(nv->fb_ring[i].fb);
+			nv->fb_ring[i].fb = NULL;
+		}
+	}
+	if (nv->wp_pres) {
+		wl_proxy_marshal_flags(nv->wp_pres, 0, NULL, wl_proxy_get_version(nv->wp_pres), WL_MARSHAL_FLAG_DESTROY);
+		nv->wp_pres = NULL;
+	}
+	wl_display_flush(nv->wl_dpy);
+	wl_event_queue_destroy(nv->wl_queue);
+	nv->wl_queue = NULL;
+	nv->fb_ok = 0;
+}
+
+/* Ask the compositor when the commit of the coming eglSwapBuffers reaches the display. */
+static void nv3d_fb_request(nv3d_ctx *nv, int64_t slot_k)
+{
+	nv3d_fb_slot *s = &nv->fb_ring[nv->fb_head++ & (uint32_t)(NV3D_FB_RING - 1)];
+	if (s->fb) {
+		wl_proxy_destroy(s->fb);
+		pthread_mutex_lock(&nv->mtx);
+		nv->fb_unanswered++;
+		pthread_mutex_unlock(&nv->mtx);
+	}
+	s->nv = nv;
+	s->slot_k = slot_k;
+	s->t_commit_us = now_us();
+	s->fb = wl_proxy_marshal_flags(nv->wp_pres, NV3D_WP_PRESENTATION_FEEDBACK, &nv3d_wp_feedback_interface,
+	                               wl_proxy_get_version(nv->wp_pres), 0, nv->wl_surf, NULL);
+	if (s->fb) wl_proxy_add_listener(s->fb, (void (**)(void))&nv3d_fb_listener, s);
+}
+
+/* Non-blocking: take what the socket holds and dispatch this driver's own queue. */
+static void nv3d_fb_pump(nv3d_ctx *nv)
+{
+	while (wl_display_prepare_read_queue(nv->wl_dpy, nv->wl_queue) != 0) {
+		wl_display_dispatch_queue_pending(nv->wl_dpy, nv->wl_queue);
+	}
+	wl_display_flush(nv->wl_dpy);
+	struct pollfd pfd = { wl_display_get_fd(nv->wl_dpy), POLLIN, 0 };
+	if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) wl_display_read_events(nv->wl_dpy);
+	else wl_display_cancel_read(nv->wl_dpy);
+	wl_display_dispatch_queue_pending(nv->wl_dpy, nv->wl_queue);
+}
 
 /* ---- Thread 2: Dedicated Pure-C VRR-Wired EGL Col-Shut1px Presenter ---- */
 
@@ -1910,7 +2387,7 @@ static void *nv3d_present_thread(void *arg)
 			pthread_mutex_unlock(&nv->pres_mtx);
 
 			pthread_mutex_lock(&nv->mtx);
-			nv->vrr_locked_hz = (vrr_state == NV3D_VRR_LOCKED && vrr_hz >= 30.0) ? vrr_hz : 0.0;
+			nv->vrr_locked_hz = (!nv->fb_ok && vrr_state == NV3D_VRR_LOCKED && vrr_hz >= 30.0) ? vrr_hz : 0.0;
 			if (vrr_hz >= 30.0) {
 				nv->disp_period_us = 1e6 / vrr_hz;
 				nv->track_nom_period_us = nv->disp_period_us;
@@ -2007,11 +2484,19 @@ static void *nv3d_present_thread(void *arg)
 		int pace_active = (vrr_hz >= 30.0) &&
 		                  (vrr_force || vrr_state == NV3D_VRR_LOCKED || vrr_state == NV3D_VRR_PROBING);
 
-		/* Under VRR master pacing, advance slot_k strictly +1 per frame (L->R->L->R):
-		 * mathematically impossible for a KWin/PLL timing blip to skip an odd slot and
-		 * invert 3D eye selection! */
-		int64_t packed = pace_active ? nv3d_next_vrr_slot_packed(nv)
-		                             : nv3d_predict_slot_packed(nv, now_ns());
+		double paced_hz = pace_active ? vrr_hz : 0.0;
+		if (nv->fb_ok && paced_hz != nv->fb_paced_hz) {
+			nv->fb_paced_hz = paced_hz;
+			pthread_mutex_lock(&nv->mtx);
+			nv->fb_locked = 0;
+			pthread_mutex_unlock(&nv->mtx);
+		}
+
+		/* Slots count commits (+1 per frame, eyes strictly alternating) whenever something
+		 * reports where each commit landed: the display feedback, or the host pacer. Only the
+		 * fallback without feedback and without pacing predicts the slot from the swap-time PLL. */
+		int64_t packed = (pace_active || nv->fb_ok) ? nv3d_next_slot_packed(nv)
+		                                              : nv3d_predict_slot_packed(nv, now_ns());
 		int eye = (int)(packed & 1LL);
 		int is_black = (int)((packed >> 1) & 1LL);
 		int64_t slot_k = packed >> 2;
@@ -2071,9 +2556,11 @@ static void *nv3d_present_thread(void *arg)
 			}
 		}
 
+		if (nv->fb_ok) nv3d_fb_request(nv, slot_k);
 		eglSwapBuffers(nv->egl_dpy, nv->egl_win_surf);
 		int64_t t_swap = now_ns();
-		nv3d_vblank_hint(nv, t_swap, slot_k);
+		if (nv->fb_ok) nv3d_fb_pump(nv);
+		else nv3d_vblank_hint(nv, t_swap, slot_k);
 
 		/* Broadcast Left-eye pair boundary to Thread 1 (when integer lockDiv applies) */
 		if (eye == 0 && !is_black) {
@@ -2106,13 +2593,13 @@ static void *nv3d_present_thread(void *arg)
 				pthread_mutex_unlock(&nv->pres_mtx);
 
 				pthread_mutex_lock(&nv->mtx);
-				if (new_st == NV3D_VRR_LOCKED) {
+				if (new_st == NV3D_VRR_LOCKED && !nv->fb_ok) {
 					nv->vrr_locked_hz = vrr_hz;
 					nv->disp_period_us = 1e6 / vrr_hz;
 					nv->track_nom_period_us = nv->disp_period_us;
 					nv->crystal_n = 0;
 					nv->crystal_period_us = nv->disp_period_us;
-				} else {
+				} else if (new_st != NV3D_VRR_LOCKED) {
 					nv->vrr_locked_hz = 0.0;
 				}
 				pthread_mutex_unlock(&nv->mtx);
@@ -2163,11 +2650,11 @@ nv3d_ctx *nv3d_open(const char *fw_path)
 	pthread_mutex_init(&nv->dav2_mtx, NULL);
 	pthread_cond_init(&nv->dav2_cv, NULL);
 	nv->req_seq = NV3D_SEQ_ALT;
-	nv->req_disp_hz = 96.0;
+	nv->req_disp_hz = 120.0;
 	nv->req_emit_override_hz = 0.0;
-	nv->req_phase_us = 14250.0;
-	nv->req_shutter_us = 2000.0;
-	nv->disp_period_us = 1e6 / 96.0;
+	nv->req_phase_us = 5600.0;
+	nv->req_shutter_us = 1200.0;
+	nv->disp_period_us = 1e6 / 120.0;
 	nv->track_nom_period_us = nv->disp_period_us;
 	nv->crystal_period_us = nv->disp_period_us;
 	nv->last_drawn_k = -1;
@@ -2180,13 +2667,15 @@ nv3d_ctx *nv3d_open(const char *fw_path)
 	nv->pres_sbs_1080 = 1;
 	nv->req_render_mode = NV3D_RENDER_DUAL;
 	nv->req_stab_alpha = 0.72f;
-	nv->req_vrr_hz = 96.0;
+	nv->req_vrr_hz = 0.0;
 	nv->req_vrr_force = 0;
-	nv->vrr_state = NV3D_VRR_PROBING;
+	nv->vrr_state = NV3D_VRR_VSYNC;
 
 	libusb_context *ctx = NULL;
 	libusb_device_handle *h = NULL;
-	if (libusb_init(&ctx) == 0) {
+	/* NV3D_NO_USB=1: software-only context (tools/dplltest.c), the emitter is left untouched. */
+	const char *no_usb = getenv("NV3D_NO_USB");
+	if (!(no_usb && no_usb[0] == '1') && libusb_init(&ctx) == 0) {
 		h = libusb_open_device_with_vid_pid(ctx, NVST_VID, NVST_PID_RUN);
 		if (!h) {
 			libusb_device_handle *hb = libusb_open_device_with_vid_pid(ctx, NVST_VID, NVST_PID_BOOT);
@@ -2364,7 +2853,7 @@ void nv3d_set_vrr(nv3d_ctx *nv, double vrr_hz, int vrr_force)
 	pthread_mutex_unlock(&nv->pres_mtx);
 
 	pthread_mutex_lock(&nv->mtx);
-	nv->vrr_locked_hz = (vrr_hz >= 30.0 && vf) ? vrr_hz : 0.0;
+	nv->vrr_locked_hz = (vrr_hz >= 30.0 && vf && !nv->fb_ok) ? vrr_hz : 0.0;
 	pthread_mutex_unlock(&nv->mtx);
 }
 
@@ -2537,16 +3026,24 @@ int nv3d_presenter_attach(nv3d_ctx *nv)
 	nv->pub_gen = 0;
 	nv->pub_fence = NULL;
 	nv->vrr_reprobe_req = 1;
+	nv->fb_paced_hz = 0.0;
+	nv->fb_ok = nv3d_fb_setup(nv);
+	pthread_mutex_lock(&nv->mtx);
+	nv->fb_locked = 0;
+	if (nv->fb_ok) nv->vrr_locked_hz = 0.0;
+	pthread_mutex_unlock(&nv->mtx);
 
 	if (pthread_create(&nv->pres_thr, NULL, nv3d_present_thread, nv) != 0) {
+		nv3d_fb_teardown(nv);
 		eglMakeCurrent(dpy, win_surf, win_surf, game_ctx);
 		if (dummy != EGL_NO_SURFACE) eglDestroySurface(dpy, dummy);
 		eglDestroyContext(dpy, pres_ctx);
 		return -7;
 	}
 	nv->pres_attached = 1;
-	fprintf(stderr, "[nv3d_mc] DECOUPLED VRR-WIRED EGL Col-Shut1px PRESENT THREAD ATTACHED (GL %d.%d, surfaceless=%d)\n",
-	        maj, min, dummy == EGL_NO_SURFACE ? 1 : 0);
+	fprintf(stderr, "[nv3d_mc] PRESENT THREAD ATTACHED (GL %d.%d, surfaceless=%d, display feedback=%s)\n",
+	        maj, min, dummy == EGL_NO_SURFACE ? 1 : 0,
+	        nv->fb_ok ? "wp_presentation" : "NONE: falling back to swap-time sync");
 	return 0;
 }
 
@@ -2668,6 +3165,7 @@ void nv3d_presenter_detach(nv3d_ctx *nv)
 	nv->pres_stop = 1;
 	pthread_mutex_unlock(&nv->pres_mtx);
 	pthread_join(nv->pres_thr, NULL);
+	nv3d_fb_teardown(nv);
 
 	pthread_mutex_lock(&nv->pair_mtx);
 	nv->pair_epoch++;
@@ -2675,7 +3173,7 @@ void nv3d_presenter_detach(nv3d_ctx *nv)
 	pthread_mutex_unlock(&nv->pair_mtx);
 
 	pthread_mutex_lock(&nv->mtx);
-	nv->lockstep_pending = 0;
+	nv->fb_locked = 0;
 	pthread_cond_signal(&nv->cv);
 	pthread_mutex_unlock(&nv->mtx);
 
@@ -2714,6 +3212,7 @@ int nv3d_configure(nv3d_ctx *nv, double disp_hz, int seq, double emit_override_h
 		nv->disp_period_us = 1e6 / disp_hz;
 		nv->track_nom_period_us = nv->disp_period_us;
 		nv->pll_locked = 0;
+		nv->fb_locked = 0;
 		nv->crystal_n = 0;
 		nv->crystal_period_us = nv->disp_period_us;
 		nv->last_z_trim_us = 0.0;
@@ -2752,7 +3251,7 @@ int nv3d_set_enabled(nv3d_ctx *nv, int on)
 	return 0;
 }
 
-static int64_t nv3d_next_vrr_slot_packed(nv3d_ctx *nv)
+static int64_t nv3d_next_slot_packed(nv3d_ctx *nv)
 {
 	pthread_mutex_lock(&nv->mtx);
 	double cur_hz = nv->vrr_locked_hz >= 30.0 ? nv->vrr_locked_hz
@@ -2867,24 +3366,7 @@ void nv3d_vblank_hint(nv3d_ctx *nv, int64_t t_swap_ns, int64_t slot_k)
 					if (np < p_nom * (1.0 - tol)) np = p_nom * (1.0 - tol);
 					if (np > p_nom * (1.0 + tol)) np = p_nom * (1.0 + tol);
 					nv->disp_period_us = np;
-					if (fabs(err) < 1200.0) {
-						if (nv->crystal_n == 0u) {
-							nv->crystal_t0_us = ts;
-							nv->crystal_k0 = nv->k_ref;
-							nv->crystal_n = 1u;
-						} else {
-							int64_t span_k = nv->k_ref - nv->crystal_k0;
-							if (span_k >= 1) {
-								double span_p = (ts - nv->crystal_t0_us) / (double)span_k;
-								double ctol = vrr_master ? 0.0020 : 0.0060;
-								if (span_p > p_nom * (1.0 - ctol) && span_p < p_nom * (1.0 + ctol)) {
-									nv->crystal_n++;
-									if (nv->crystal_n <= 240u) nv->crystal_period_us = span_p;
-									else nv->crystal_period_us += 0.005 * (span_p - nv->crystal_period_us);
-								}
-							}
-						}
-					}
+					if (fabs(err) < 1200.0) nv3d_crystal_sample(nv, ts, p_nom, vrr_master ? 0.0020 : 0.0060);
 				}
 			} else {
 				/* Genuine VRR phase step (>= 2.2 ms): require 4 consistent frames before snapping,
@@ -2899,6 +3381,7 @@ void nv3d_vblank_hint(nv3d_ctx *nv, int64_t t_swap_ns, int64_t slot_k)
 					nv->t_ref_us = ts;
 					nv->k_ref = new_k;
 					if (!vrr_master) nv->last_drawn_k = new_k;
+					nv->reacquire_req = 1;
 					nv->step_cnt = 0;
 				}
 			}
@@ -2910,6 +3393,7 @@ void nv3d_vblank_hint(nv3d_ctx *nv, int64_t t_swap_ns, int64_t slot_k)
 			nv->t_ref_us = ts;
 			nv->k_ref = base_k;
 			if (!vrr_master) nv->last_drawn_k = base_k;
+			nv->reacquire_req = 1;
 			nv->step_cnt = 0;
 		}
 	}
@@ -2972,6 +3456,78 @@ void nv3d_stats(nv3d_ctx *nv, double out[20])
 	out[16] = (double)nv->vrr_state;
 	out[17] = nv->req_vrr_hz;
 	pthread_mutex_unlock(&nv->pres_mtx);
+}
+
+/* Fill out[8] with the display clock as measured through wp_presentation:
+ * [0]=feedback usable, [1]=frames presented, [2]=commits discarded (never shown),
+ * [3]=confirmed timeline steps (each reacquires the emitter), [4]=rms deviation of display
+ * instants from the PLL (us), [5]=commit to display latency (us, EMA), [6]=PLL period (us),
+ * [7]=feedback requests the compositor never answered. */
+void nv3d_display_stats(nv3d_ctx *nv, double out[8])
+{
+	memset(out, 0, 8 * sizeof(double));
+	if (!nv) return;
+	pthread_mutex_lock(&nv->mtx);
+	out[0] = (double)nv->fb_ok;
+	out[1] = (double)nv->fb_presented;
+	out[2] = (double)nv->fb_discarded;
+	out[3] = (double)nv->fb_steps;
+	out[4] = sqrt(nv->fb_err_sq_ema);
+	out[5] = nv->fb_latency_us;
+	out[6] = nv->disp_period_us;
+	out[7] = (double)nv->fb_unanswered;
+	pthread_mutex_unlock(&nv->mtx);
+}
+
+/* Fill out with the last display timeline events (up to 16, newest first), 4 doubles each:
+ * [0]=display instant (us, CLOCK_MONOTONIC), [1]=slot, [2]=deviation that triggered it (us:
+ * 0 for kinds 1 and 2, new minus old period for kind 3, step error for kind 4), [3]=kind
+ * (1=first lock, 2=slot count restart, 3=rate adopted, 4=confirmed step). Returns the number
+ * of events written (0 for a NULL nv or out). */
+int nv3d_display_steps(nv3d_ctx *nv, double *out, int max_events)
+{
+	if (!nv || !out || max_events <= 0) return 0;
+	pthread_mutex_lock(&nv->mtx);
+	uint64_t total = nv->fb_ev_total;
+	int n = total < (uint64_t)NV3D_STEP_RING ? (int)total : NV3D_STEP_RING;
+	if (n > max_events) n = max_events;
+	for (int i = 0; i < n; i++) {
+		const nv3d_step_ev *e = &nv->fb_ev[(total - 1u - (uint64_t)i) & (uint64_t)(NV3D_STEP_RING - 1)];
+		out[4 * i + 0] = e->t_us;
+		out[4 * i + 1] = (double)e->slot;
+		out[4 * i + 2] = e->err_us;
+		out[4 * i + 3] = (double)e->kind;
+	}
+	pthread_mutex_unlock(&nv->mtx);
+	return n;
+}
+
+/* Test hooks (tools/dplltest.c): drive the display PLL with a synthetic display timeline and
+ * read its state, without a window, a compositor or an emitter.
+ * state[8]: [0]=k_ref, [1]=t_ref_us, [2]=period us, [3]=steps, [4]=crystal period us,
+ * [5]=crystal samples, [6]=reacquire requested (cleared by this call), [7]=locked. */
+void nv3d_test_display_hint(nv3d_ctx *nv, double paced_hz, int64_t slot_k, double t_disp_us, double t_commit_us)
+{
+	if (!nv) return;
+	nv->fb_paced_hz = paced_hz;
+	nv3d_display_hint(nv, slot_k, t_disp_us, t_commit_us);
+}
+
+void nv3d_test_pll_state(nv3d_ctx *nv, double state[8])
+{
+	memset(state, 0, 8 * sizeof(double));
+	if (!nv) return;
+	pthread_mutex_lock(&nv->mtx);
+	state[0] = (double)nv->k_ref;
+	state[1] = nv->t_ref_us;
+	state[2] = nv->disp_period_us;
+	state[3] = (double)nv->fb_steps;
+	state[4] = nv->crystal_period_us;
+	state[5] = (double)nv->crystal_n;
+	state[6] = (double)nv->reacquire_req;
+	state[7] = (double)(nv->pll_locked && nv->fb_locked);
+	nv->reacquire_req = 0;
+	pthread_mutex_unlock(&nv->mtx);
 }
 
 double nv3d_max_shutter_us(double disp_hz, int seq, double emit_override_hz)
@@ -3233,6 +3789,17 @@ JNIEXPORT void JNICALL Java_io_github_lasimeri_nv3dvision_NativeEmitter_nDibrSta
 	nv3d_dibr_stats((nv3d_ctx *)(intptr_t)ptr, tmp);
 	if (jout && (*env)->GetArrayLength(env, jout) >= 6) {
 		(*env)->SetDoubleArrayRegion(env, jout, 0, 6, tmp);
+	}
+}
+
+JNIEXPORT void JNICALL Java_io_github_lasimeri_nv3dvision_NativeEmitter_nDisplayStats(
+	JNIEnv *env, jclass cls, jlong ptr, jdoubleArray jout)
+{
+	(void)cls;
+	double tmp[8];
+	nv3d_display_stats((nv3d_ctx *)(intptr_t)ptr, tmp);
+	if (jout && (*env)->GetArrayLength(env, jout) >= 8) {
+		(*env)->SetDoubleArrayRegion(env, jout, 0, 8, tmp);
 	}
 }
 
