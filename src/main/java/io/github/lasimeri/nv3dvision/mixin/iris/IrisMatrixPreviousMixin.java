@@ -43,7 +43,7 @@ public abstract class IrisMatrixPreviousMixin {
         }
     }
 
-    @Inject(method = "get()Lorg/joml/Matrix4fc;", at = @At("RETURN"), remap = false)
+    @Inject(method = "get()Lorg/joml/Matrix4fc;", at = @At("RETURN"), cancellable = true, remap = false)
     private void nv3d$storeEyePreviousMatrix(CallbackInfoReturnable<Matrix4fc> cir) {
         StereoEngine eng = StereoEngine.get();
         if (!eng.isRenderingStereoEye() || !eng.config().depthSync) {
