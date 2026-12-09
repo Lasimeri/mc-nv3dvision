@@ -14,3 +14,4 @@ dist/
 *.jfr
 *.tmp
 *~
+config/
