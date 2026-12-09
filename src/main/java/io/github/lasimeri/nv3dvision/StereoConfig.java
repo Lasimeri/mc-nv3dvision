@@ -24,22 +24,22 @@ public final class StereoConfig {
     private static final Logger LOG = LoggerFactory.getLogger("nv3dvision");
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
 
-    public int schemaVersion = 9;
+    public int schemaVersion = 10;
     public boolean enabled = true;
-    public double targetGameFps = 30.0;
+    public double targetGameFps = 60.0;
     public int seqMode = NativeEmitter.SEQ_ALT;
-    public double emitOverrideHz = 0.0;              /* 0 = VRR/VSync harmonic, or 30.0..180.0 explicit */
-    public double vrrSyncHz = 90.0;                  /* 90.00 Hz VRR Alt (45.00 Hz/eye: lowest rate P1431 locks, >=85Hz floor) */
+    public double emitOverrideHz = 0.0;              /* 0 = crystal-locked 120.00 Hz Alt (60.00 Hz/eye) */
+    public double vrrSyncHz = 0.0;                   /* 0 = native hardware 120.00 Hz VSync (60.00 Hz/eye, zero flicker) */
     public boolean vrrForce = false;                 /* true = skip windowed quantization fallback */
     public int colMode = NativeEmitter.COL_SHUT_1PX; /* 0=Col-Shut1px, 1=Col-Shut2px, 2=Full-Shut */
 
-    /* Dual optically calibrated G70NC profiles (90 Hz VRR default, zero xtalk pedestal lift) */
-    public double phaseUs90 = 14250.0;               /* nvst-odyssey-g70nc.txt 90 Hz VRR lock */
-    public double shutterUs90 = 2800.0;              /* Smooth duty cycle inside 90 Hz settled window */
-    public float xtalk90 = 0.00f;                    /* Zero gray/white pedestal lift */
+    /* Dual optically calibrated G70NC profiles (120.00 Hz default, zero xtalk pedestal lift) */
+    public double phaseUs90 = 14250.0;               /* Optional 90 Hz VRR profile */
+    public double shutterUs90 = 2800.0;
+    public float xtalk90 = 0.00f;
 
-    public double phaseUs = 5000.0;                  /* Fallback 120 Hz VSync lock */
-    public double shutterUs = 1600.0;
+    public double phaseUs = 5000.0;                  /* Verified 120.00 Hz (60.00 Hz/eye) G70NC Col-Shut1px lock */
+    public double shutterUs = 1200.0;                /* Clean settled VA window @ 120 Hz (zero flash) */
     public float xtalk = 0.00f;                      /* Zero gray/white pedestal lift */
 
     /* NVIDIA 3D Vision Developer Guide camera & depth comfort settings */
@@ -166,23 +166,25 @@ public final class StereoConfig {
                         cfg.colMode = NativeEmitter.COL_SHUT_1PX;
                         migrated = true;
                     }
-                    if (cfg.schemaVersion < 9) {
+                    if (cfg.schemaVersion < 10) {
                         cfg.enabled = true;
+                        cfg.targetGameFps = 60.0;
                         cfg.seqMode = NativeEmitter.SEQ_ALT;
-                        cfg.vrrSyncHz = 90.0;
+                        cfg.vrrSyncHz = 0.0;
                         cfg.vrrForce = false;
                         cfg.emitOverrideHz = 0.0;
+                        cfg.phaseUs = 5000.0;
+                        cfg.shutterUs = 1200.0;
+                        cfg.xtalk = 0.00f;
                         cfg.phaseUs90 = 14250.0;
                         cfg.shutterUs90 = 2800.0;
                         cfg.xtalk90 = 0.00f;
-                        cfg.xtalk = 0.00f;
-                        cfg.shutterUs = 1600.0;
                         cfg.colMode = NativeEmitter.COL_SHUT_1PX;
                         cfg.ipdBlocks = 0.16f;
                         cfg.convergenceBlocks = 2.0f;
                         cfg.swapEyes = true;
                         cfg.hwControls = false;
-                        cfg.schemaVersion = 9;
+                        cfg.schemaVersion = 10;
                         migrated = true;
                     }
                     cfg.clamp();

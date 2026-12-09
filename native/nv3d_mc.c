@@ -1354,11 +1354,11 @@ nv3d_ctx *nv3d_open(const char *fw_path)
 	pthread_cond_init(&nv->cv, NULL);
 	pthread_mutex_init(&nv->pres_mtx, NULL);
 	nv->req_seq = NV3D_SEQ_ALT;
-	nv->req_disp_hz = 90.0;
+	nv->req_disp_hz = 120.0;
 	nv->req_emit_override_hz = 0.0;
-	nv->req_phase_us = 14250.0;
-	nv->req_shutter_us = 2800.0;
-	nv->disp_period_us = 1e6 / 90.0;
+	nv->req_phase_us = 5000.0;
+	nv->req_shutter_us = 1200.0;
+	nv->disp_period_us = 1e6 / 120.0;
 	nv->track_nom_period_us = nv->disp_period_us;
 	nv->crystal_period_us = nv->disp_period_us;
 	nv->last_drawn_k = -1;
@@ -1367,9 +1367,9 @@ nv3d_ctx *nv3d_open(const char *fw_path)
 	nv->pres_swap_eyes = 1;
 	nv->pres_col_mode = NV3D_COL_1PX;
 	nv->pres_xtalk = 0.0f;
-	nv->req_vrr_hz = 90.0;
+	nv->req_vrr_hz = 0.0;
 	nv->req_vrr_force = 0;
-	nv->vrr_state = NV3D_VRR_PROBING;
+	nv->vrr_state = NV3D_VRR_VSYNC;
 
 	libusb_context *ctx = NULL;
 	libusb_device_handle *h = NULL;

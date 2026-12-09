@@ -20,13 +20,12 @@ Three strictly decoupled threads isolate game rendering stalls (chunk loading, s
    - Drives the Cypress FX2LP (`0955:0007`) USB IR emitter using a critically damped Type-II PLL (`alpha=0.03`, `beta=0.00022`), a Dynamic VRR Frequency Follower (`28.5-240 Hz`), a 4-frame VRR phase-step filter, FX2LP Timer-2 `Z` crystal auto-trim, and the 266.21 `cmd_tim`-last `0x140D` register invariant.
    - Polls the physical IR pyramid front button and rear depth wheel at `10 Hz`.
 
-## Default Configuration (`v4.5.2+mc26.3`, `schemaVersion = 9`)
+## Default Configuration (`v4.5.3+mc26.3`, `schemaVersion = 10`)
 
 - **Eye polarity:** Swapped (`swapEyes = true`, `R/L`) by default.
-- **Game frame rate:** `30.00 FPS` stereo pairs (`targetGameFps = 30.0`, `30.00 FPS` per eye).
-- **Per-eye switching frequency:** Default **`45.00 Hz/eye`** (`90.00 Hz` VRR `Alt`, the lowest rate NVIDIA `P1431` shutter glasses reliably lock above their `~85 Hz` hardware IR floor; configurable across `30-90 Hz/eye` via `/stereo3d eye-hz <30..90>`).
-- **Sync polling frequency:** Default **`90.00 Hz`** alternating (`45.00 Hz` full L+R stereo-pair sync; raw emitter polling unlocked across `30-180 Hz` via `/stereo3d poll <30..180>`).
-- **Optical mode:** `Col-Shut1px` (`colMode = 0`), `xtalk = 0%` (zero black-level pedestal washout), `phaseUs90 = 14250`, `shutterUs90 = 2800`.
+- **Game frame rate:** `60.00 FPS` stereo pairs (`targetGameFps = 60.0`, `60.00 FPS` per eye).
+- **Per-eye switching frequency:** Native **`60.00 Hz/eye`** (`120.00 Hz` hardware VSync `Alt`, exact `1:1` with `60.00 FPS` per eye in-game, zero flicker; configurable across `30-90 Hz/eye` via `/stereo3d eye-hz <30..90>`).
+- **Optical mode:** `Col-Shut1px` (`colMode = 0`), `xtalk = 0%` (zero black-level pedestal washout), `phaseUs = 5000`, `shutterUs = 1200`.
 - **Stereo camera:** `ipdBlocks = 0.16`, `convergenceBlocks = 2.0`, `handStereo = true`, `crosshair3d = true`.
 
 ## Firmware Requirement (`nvstusb.fw`)
@@ -49,7 +48,7 @@ Requirements:
 
 ```bash
 ./build.sh
-cp dist/nv3dvision-4.5.2+mc26.3.jar ~/.minecraft/mods/
+cp dist/nv3dvision-4.5.3+mc26.3.jar ~/.minecraft/mods/
 ```
 
 Environment overrides supported by `build.sh`: `JDK`, `MC_DIR`, `MC_JAR`, `FAPI_JAR`, `NVST_FW`.
