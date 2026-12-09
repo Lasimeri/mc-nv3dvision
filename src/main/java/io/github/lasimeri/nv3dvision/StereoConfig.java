@@ -24,12 +24,12 @@ public final class StereoConfig {
     private static final Logger LOG = LoggerFactory.getLogger("nv3dvision");
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
 
-    public int schemaVersion = 14;
+    public int schemaVersion = 15;
     public boolean enabled = true;
-    public double targetGameFps = 30.0;
+    public double targetGameFps = 24.0;              /* Exact 2:1 integer lockstep to 48.00 Hz/eye (96.00 Hz VRR) */
     public int seqMode = NativeEmitter.SEQ_ALT;
     public double emitOverrideHz = 0.0;              /* 0 = VRR-PLL crystal-immune sync (48.00 Hz USB on 96.00 Hz IR) */
-    public double vrrSyncHz = 96.0;                  /* 96.00 Hz VRR Alt (48.00 Hz/eye) + 30.00 FPS/eye in-game */
+    public double vrrSyncHz = 96.0;                  /* 96.00 Hz VRR Alt (48.00 Hz/eye, 48.00 Hz poll) + 24.00 FPS/eye */
     public boolean vrrForce = false;                 /* true = skip windowed quantization fallback */
     public int colMode = NativeEmitter.COL_SHUT_1PX; /* 0=Col-Shut1px, 1=Col-Shut2px, 2=Full-Shut, 3=Full-SBS */
     public int renderMode = NativeEmitter.RENDER_DUAL; /* 0=Dual-Pass, 1=Single-Pass DIBR (GPU Z), 2=DIBR (Depth Anything V2) */
@@ -184,10 +184,11 @@ public final class StereoConfig {
                         cfg.colMode = NativeEmitter.COL_SHUT_1PX;
                         migrated = true;
                     }
-                    if (cfg.schemaVersion < 14) {
+                    if (cfg.schemaVersion < 15) {
                         boolean keepSwap = (cfg.schemaVersion >= 12);
+                        boolean keepRender = (cfg.schemaVersion >= 14);
                         cfg.enabled = true;
-                        cfg.targetGameFps = 30.0;
+                        cfg.targetGameFps = 24.0;
                         cfg.seqMode = NativeEmitter.SEQ_ALT;
                         cfg.vrrSyncHz = 96.0;
                         cfg.vrrForce = false;
@@ -198,15 +199,17 @@ public final class StereoConfig {
                         cfg.phaseUs90 = 14250.0;
                         cfg.shutterUs90 = 2000.0;
                         cfg.xtalk90 = 0.00f;
-                        cfg.colMode = NativeEmitter.COL_SHUT_1PX;
-                        cfg.renderMode = NativeEmitter.RENDER_DUAL;
-                        cfg.depthStab = 0.72f;
-                        cfg.sbsExact1080 = true;
+                        if (!keepRender) {
+                            cfg.colMode = NativeEmitter.COL_SHUT_1PX;
+                            cfg.renderMode = NativeEmitter.RENDER_DUAL;
+                            cfg.depthStab = 0.72f;
+                            cfg.sbsExact1080 = true;
+                        }
                         cfg.ipdBlocks = 0.16f;
                         cfg.convergenceBlocks = 2.0f;
                         if (!keepSwap) cfg.swapEyes = true;
                         cfg.hwControls = false;
-                        cfg.schemaVersion = 14;
+                        cfg.schemaVersion = 15;
                         migrated = true;
                     }
                     cfg.clamp();
