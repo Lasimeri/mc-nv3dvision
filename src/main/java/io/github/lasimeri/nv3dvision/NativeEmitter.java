@@ -111,19 +111,17 @@ public final class NativeEmitter {
         return nPresenterAttach(handle);
     }
 
-    public static void presenterPublish(long handle, int texL, int texR, int depthL, int depthR,
-                                        int w, int h, boolean swapEyes, boolean calCard,
-                                        int colMode, boolean depthView, float xtalk) {
+    public static void presenterPublish(long handle, int texL, int texR, int w, int h,
+                                        boolean swapEyes, boolean calCard, int colMode, float xtalk) {
         if (loaded && handle != 0L) {
-            nPresenterPublish(handle, texL, texR, depthL, depthR, w, h,
-                    swapEyes, calCard, colMode, depthView, xtalk);
+            nPresenterPublish(handle, texL, texR, w, h, swapEyes, calCard, colMode, xtalk);
         }
     }
 
     public static void presenterSetFlags(long handle, boolean swapEyes, boolean calCard,
-                                         int colMode, boolean depthView, float xtalk) {
+                                         int colMode, float xtalk) {
         if (loaded && handle != 0L) {
-            nPresenterSetFlags(handle, swapEyes, calCard, colMode, depthView, xtalk);
+            nPresenterSetFlags(handle, swapEyes, calCard, colMode, xtalk);
         }
     }
 
@@ -146,9 +144,9 @@ public final class NativeEmitter {
     }
 
     public static int configure(long handle, double dispHz, int seq, double emitOverrideHz,
-                                double pollSyncHz, double phaseUs, double shutterUs) {
+                                double phaseUs, double shutterUs) {
         if (!loaded || handle == 0L) return -1;
-        return nConfigure(handle, dispHz, seq, emitOverrideHz, pollSyncHz, phaseUs, shutterUs);
+        return nConfigure(handle, dispHz, seq, emitOverrideHz, phaseUs, shutterUs);
     }
 
     public static void reacquire(long handle) {
@@ -158,10 +156,6 @@ public final class NativeEmitter {
     public static int setEnabled(long handle, boolean on) {
         if (!loaded || handle == 0L) return -1;
         return nSetEnabled(handle, on);
-    }
-
-    public static void setHwPoll(long handle, boolean on) {
-        if (loaded && handle != 0L) nSetHwPoll(handle, on);
     }
 
     public static long predictSlotPacked(long handle, long tNowNs) {
@@ -184,9 +178,9 @@ public final class NativeEmitter {
         }
     }
 
-    public static void stats(long handle, double[] out22) {
-        if (loaded && handle != 0L && out22 != null && out22.length >= 22) {
-            nStats(handle, out22);
+    public static void stats(long handle, double[] out20) {
+        if (loaded && handle != 0L && out20 != null && out20.length >= 20) {
+            nStats(handle, out20);
         }
     }
 
@@ -206,20 +200,18 @@ public final class NativeEmitter {
     private static native long nOpen(String fwPath);
     private static native boolean nHasEmitter(long ptr);
     private static native int nPresenterAttach(long ptr);
-    private static native void nPresenterPublish(long ptr, int texL, int texR, int depthL, int depthR,
-                                                 int w, int h, boolean swapEyes, boolean calCard,
-                                                 int colMode, boolean depthView, float xtalk);
+    private static native void nPresenterPublish(long ptr, int texL, int texR, int w, int h,
+                                                 boolean swapEyes, boolean calCard,
+                                                 int colMode, float xtalk);
     private static native void nPresenterSetFlags(long ptr, boolean swapEyes, boolean calCard,
-                                                  int colMode, boolean depthView, float xtalk);
+                                                  int colMode, float xtalk);
     private static native void nSetVrr(long ptr, double vrrHz, boolean vrrForce);
     private static native void nNotifyFullscreen(long ptr, boolean isFullscreen);
     private static native void nPresenterDetach(long ptr);
     private static native int nConfigure(long ptr, double dispHz, int seq,
-                                         double emitOverrideHz, double pollSyncHz,
-                                         double phaseUs, double shutterUs);
+                                         double emitOverrideHz, double phaseUs, double shutterUs);
     private static native void nReacquire(long ptr);
     private static native int nSetEnabled(long ptr, boolean on);
-    private static native void nSetHwPoll(long ptr, boolean on);
     private static native long nPredictSlotPacked(long ptr, long tNowNs);
     private static native void nVblankHint(long ptr, long tSwapNs, long slotK);
     private static native void nPollInput(long ptr, int[] out3);

@@ -10,26 +10,23 @@ Three strictly decoupled threads isolate game rendering stalls (chunk loading, s
 
 1. **Thread 1 (Minecraft Render Thread, `30.00 FPS`, surfaceless `EGL_NO_SURFACE`):**
    - Renders Left and Right eyes from a frozen cyclopean camera pose using reversed-Z-invariant asymmetric off-axis frustum shear (`m20`).
-   - Implements NVIDIA 3D Vision Developer Guide geometry rules (`GDC 2011` `<= 6.5%` Real Eye Separation cap, `NVISION08` eye-space affine first-person hand stereo for both vanilla and Iris `HandRenderer`, `BPG-05394` EMA-smoothed Laser-Sight 3D crosshair).
-   - Isolates Iris temporal/depth-reprojection state (`CameraPositionTracker`, `MatrixUniforms$Previous`) per stereo eye so shaderpacks (e.g. Complementary Reimagined) never cross-contaminate `previousCameraPosition`, `gbufferPreviousProjection`, or `gbufferPreviousModelView` across eyes.
-   - Captures both color (`texL`, `texR`) AND hardware depth (`depthL`, `depthR` from `mainRenderTarget.getDepthTexture()`) into a triple-buffered RenderPearl GL texture ring and publishes all four atomically under one non-blocking `GLsync` fence.
+   - Implements NVIDIA 3D Vision Developer Guide geometry rules (`GDC 2011` `<= 6.5%` Real Eye Separation cap, `NVISION08` eye-space affine first-person hand stereo, `BPG-05394` EMA-smoothed Laser-Sight 3D crosshair).
+   - Publishes `(texL, texR)` into a triple-buffered RenderPearl GL texture ring with a non-blocking `GLsync` fence.
 2. **Thread 2 (Native C `nv3d_present_thread`, `SCHED_RR` prio 15, owns Minecraft's `EGLSurface`):**
-   - Locks exact **`120.00 Hz`** (`60.00 Hz/eye`) via hardware-native `eglSwapInterval(1)` on `120 Hz` panels (zero VRR-probe jitter or beat drops), or VRR-paces to `120.00 Hz` on `> 120 Hz` displays.
-   - Renders `Col-Shut1px`, `Col-Shut2px`, or `Full-Shut` with per-eye synced hardware depth binding (`u_depth_self`, `u_depth_other`), optional live per-eye depth-buffer inspection (`/stereo3d depth`), optional depth-modulated crosstalk cancellation (`xtalk = 0%` default), and a native-resolution `L / R` optical calibration card.
+   - Drives VRR-paced display scanout via `glFinish()` + `clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME)` + x86 `pause` spin before `eglSwapBuffers()`.
+   - Automatically probes VRR lock vs windowed compositor quantization (re-probing on `F11` fullscreen toggle or resize).
+   - Renders `Col-Shut1px`, `Col-Shut2px`, or `Full-Shut` with optional linear-RGB crosstalk cancellation (`cancel_xtalk`) and a native-resolution column-masked `L / R` optical calibration card.
 3. **Thread 3 (Native C `nv3d_pacer`, `SCHED_RR` prio 20, `libusb-1.0`):**
-   - Drives the Cypress FX2LP (`0955:0007`) USB IR emitter at exact crystal-trimmed **`120.00 Hz`** (`60.00 Hz/eye`) with decimated **`30-60 Hz` USB `0xAA` sync polling (`poll_div >= 2`)**:
-     - Disassembled FX2LP 266.21 `0x04E1..0x0570` gates Timer-2 `RCAP2L/H` period adaptation strictly to `|interval - Z| < |Z|/32` (`3.125%`), so `poll_div >= 2` (`60 Hz` @ `poll_div=2`, `40 Hz` @ `poll_div=3`, `30 Hz` @ `poll_div=4`) leaves `RCAP2L/H` untouched at exact crystal-trimmed `Z`.
-     - `0x03A8..0x03AE` autonomously flips eye bit `0xB2` and fires Timer-0 IR tokens on every `120.00 Hz` boundary while `0x0591..0x0676` applies the `+/- 5.33 us` phase-lock nudge and resets the `40`-period (`333 ms`) watchdog (`0x54..0x55`) on every `0xAA` packet.
+   - Drives the Cypress FX2LP (`0955:0007`) USB IR emitter using a critically damped Type-II PLL (`alpha=0.03`, `beta=0.00022`), a Dynamic VRR Frequency Follower (`28.5-240 Hz`), a 4-frame VRR phase-step filter, FX2LP Timer-2 `Z` crystal auto-trim, and the 266.21 `cmd_tim`-last `0x140D` register invariant.
    - Polls the physical IR pyramid front button and rear depth wheel at `10 Hz`.
 
-## Default Configuration (`v5.0.0+mc26.3`, `schemaVersion = 8`)
+## Default Configuration (`v4.5.1+mc26.3`, `schemaVersion = 8`)
 
 - **Eye polarity:** Swapped (`swapEyes = true`, `R/L`) by default.
-- **Game frame rate:** `30.00 FPS` stereo pairs (`targetGameFps = 30.0`), decoupled from `120.00 Hz` shutter switching.
-- **Per-eye switching frequency:** Exact **`60.00 Hz/eye`** (`120.00 Hz` alternating `SEQ_ALT`, configurable across `30-90 Hz/eye` via `/stereo3d eye-hz <30..90>`).
-- **USB `0xAA` sync polling frequency:** Default **`60.00 Hz`** (`pollSyncHz = 60.0`, `poll_div = 2` on `120.00 Hz` crystal-trimmed `Z`; configurable across **`30-60 Hz`** via `/stereo3d poll <30..60>` or `1:1` via `/stereo3d poll full`).
-- **Per-eye depth sync:** `depthSync = true` (atomic `(texL, texR, depthL, depthR)` triple-buffered capture + Iris per-eye `CameraPositionTracker`, `MatrixUniforms$Previous`, and `HandRenderer` isolation).
-- **Optical mode:** `Col-Shut1px` (`colMode = 0`), `xtalk = 0%` (zero black-level pedestal washout), `phaseUs = 5000`, `shutterUs = 1200`.
+- **Game frame rate:** `30.00 FPS` stereo pairs (`targetGameFps = 30.0`, `30.00 FPS` per eye).
+- **Per-eye switching frequency:** Default **`30.00 Hz/eye`** (`60.00 Hz` VRR `Alt`, exact `1:1` match to `30.00 FPS` per eye in-game; configurable across `30-90 Hz/eye` via `/stereo3d eye-hz <30..90>`).
+- **Sync polling frequency:** Default **`60.00 Hz`** alternating (`30.00 Hz` full L+R stereo-pair sync; raw emitter polling unlocked across `30-180 Hz` via `/stereo3d poll <30..180>`).
+- **Optical mode:** `Col-Shut1px` (`colMode = 0`), `xtalk = 0%` (zero black-level pedestal washout), `phaseUs90 = 14250`, `shutterUs90 = 2800`.
 - **Stereo camera:** `ipdBlocks = 0.16`, `convergenceBlocks = 2.0`, `handStereo = true`, `crosshair3d = true`.
 
 ## Firmware Requirement (`nvstusb.fw`)
@@ -52,7 +49,7 @@ Requirements:
 
 ```bash
 ./build.sh
-cp dist/nv3dvision-5.0.0+mc26.3.jar ~/.minecraft/mods/
+cp dist/nv3dvision-4.5.1+mc26.3.jar ~/.minecraft/mods/
 ```
 
 Environment overrides supported by `build.sh`: `JDK`, `MC_DIR`, `MC_JAR`, `FAPI_JAR`, `NVST_FW`.
@@ -73,9 +70,8 @@ Environment overrides supported by `build.sh`: `JDK`, `MC_DIR`, `MC_JAR`, `FAPI_
 
 ### Client Commands (`/stereo3d`)
 - `/stereo3d status` : Full live telemetry (game FPS, presenter Hz, PLL, IR Hz & Hz/eye, USB latency/jitter, separation, eye order)
-- `/stereo3d eye-hz <30..90>` : Set per-eye switching rate directly (`60` default = exact `120.00 Hz` Alt)
-- `/stereo3d poll <auto | full | 30..120>` : Set decimated USB `0xAA` sync polling (`60` default = `poll_div=2`, `30` = `poll_div=4`, `full` = `1:1`)
-- `/stereo3d depth` / `/stereo3d depth-sync` : Toggle live per-eye hardware depth visualizer or per-eye depth buffer capture & Iris temporal isolation
+- `/stereo3d eye-hz <30..90>` : Set per-eye switching rate directly (`30-90 Hz/eye` -> `60-180 Hz` Alt VRR)
+- `/stereo3d poll <auto | 30..180>` : Set emitter polling to VRR-harmonic auto or explicit rate (`30-60 Hz` unlocked)
 - `/stereo3d vrr <auto | off | 30..180 | force 30..180>` : Configure VRR presenter target rate
 - `/stereo3d swap` : Swap eye polarity (`R/L` <-> `L/R`)
 - `/stereo3d mode <col1px | col2px | full>` : Select column-shutter or full-frame mode

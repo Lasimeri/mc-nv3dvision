@@ -2,17 +2,13 @@
   "required": true,
   "minVersion": "0.8",
   "package": "io.github.lasimeri.nv3dvision.mixin",
-  "plugin": "io.github.lasimeri.nv3dvision.mixin.Nv3dMixinPlugin",
   "compatibilityLevel": "JAVA_21",
   "client": [
     "MinecraftStereoMixin",
     "GlSurfaceStereoMixin",
     "CameraStereoMixin",
     "GameRendererStereoMixin",
-    "HudStereoMixin",
-    "iris.IrisCameraTrackerMixin",
-    "iris.IrisMatrixPreviousMixin",
-    "iris.IrisHandRendererMixin"
+    "HudStereoMixin"
   ],
   "injectors": {
     "defaultRequire": 1
