@@ -21,6 +21,7 @@
 #define _GNU_SOURCE
 #include <EGL/egl.h>
 #include <GL/gl.h>
+#include <dlfcn.h>
 #include <jni.h>
 #include <libusb.h>
 #include <math.h>
@@ -41,6 +42,7 @@ typedef void   (*pfn_glBindFramebuffer)(GLenum, GLuint);
 typedef void   (*pfn_glGenFramebuffers)(GLsizei, GLuint *);
 typedef void   (*pfn_glDeleteFramebuffers)(GLsizei, const GLuint *);
 typedef void   (*pfn_glFramebufferTexture2D)(GLenum, GLenum, GLenum, GLuint, GLint);
+typedef void   (*pfn_glBlitFramebuffer)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
 typedef GLuint (*pfn_glCreateShader)(GLenum);
 typedef void   (*pfn_glShaderSource)(GLuint, GLsizei, const GLchar *const *, const GLint *);
 typedef void   (*pfn_glCompileShader)(GLuint);
@@ -69,8 +71,32 @@ typedef void   (*pfn_glBindSampler)(GLuint, GLuint);
 #ifndef GL_FRAMEBUFFER
 #define GL_FRAMEBUFFER                0x8D40
 #endif
+#ifndef GL_READ_FRAMEBUFFER
+#define GL_READ_FRAMEBUFFER           0x8CA8
+#endif
 #ifndef GL_DRAW_FRAMEBUFFER
 #define GL_DRAW_FRAMEBUFFER           0x8CA9
+#endif
+#ifndef GL_TEXTURE2
+#define GL_TEXTURE2                   0x84C2
+#endif
+#ifndef GL_TEXTURE3
+#define GL_TEXTURE3                   0x84C3
+#endif
+#ifndef GL_RG16F
+#define GL_RG16F                      0x822F
+#endif
+#ifndef GL_RG
+#define GL_RG                         0x8227
+#endif
+#ifndef GL_R32F
+#define GL_R32F                       0x822E
+#endif
+#ifndef GL_RED
+#define GL_RED                        0x1903
+#endif
+#ifndef GL_HALF_FLOAT
+#define GL_HALF_FLOAT                 0x140B
 #endif
 #ifndef GL_COLOR_ATTACHMENT0
 #define GL_COLOR_ATTACHMENT0          0x8CE0
@@ -134,6 +160,7 @@ static pfn_glBindFramebuffer      p_glBindFramebuffer;
 static pfn_glGenFramebuffers      p_glGenFramebuffers;
 static pfn_glDeleteFramebuffers   p_glDeleteFramebuffers;
 static pfn_glFramebufferTexture2D p_glFramebufferTexture2D;
+static pfn_glBlitFramebuffer      p_glBlitFramebuffer;
 static pfn_glCreateShader         p_glCreateShader;
 static pfn_glShaderSource         p_glShaderSource;
 static pfn_glCompileShader        p_glCompileShader;
@@ -169,6 +196,7 @@ static int load_gl_procs(void)
 	p_glGenFramebuffers      = (pfn_glGenFramebuffers)eglGetProcAddress("glGenFramebuffers");
 	p_glDeleteFramebuffers   = (pfn_glDeleteFramebuffers)eglGetProcAddress("glDeleteFramebuffers");
 	p_glFramebufferTexture2D = (pfn_glFramebufferTexture2D)eglGetProcAddress("glFramebufferTexture2D");
+	p_glBlitFramebuffer      = (pfn_glBlitFramebuffer)eglGetProcAddress("glBlitFramebuffer");
 	p_glCreateShader         = (pfn_glCreateShader)eglGetProcAddress("glCreateShader");
 	p_glShaderSource         = (pfn_glShaderSource)eglGetProcAddress("glShaderSource");
 	p_glCompileShader        = (pfn_glCompileShader)eglGetProcAddress("glCompileShader");
@@ -195,7 +223,7 @@ static int load_gl_procs(void)
 	p_glBindSampler          = (pfn_glBindSampler)eglGetProcAddress("glBindSampler");
 	return p_glFenceSync && p_glClientWaitSync && p_glDeleteSync &&
 	       p_glBindFramebuffer && p_glGenFramebuffers && p_glDeleteFramebuffers &&
-	       p_glFramebufferTexture2D &&
+	       p_glFramebufferTexture2D && p_glBlitFramebuffer &&
 	       p_glCreateShader && p_glShaderSource && p_glCompileShader &&
 	       p_glGetShaderiv && p_glGetShaderInfoLog && p_glDeleteShader &&
 	       p_glCreateProgram && p_glAttachShader && p_glLinkProgram &&
@@ -216,7 +244,7 @@ static const char *STEREO_VS_SRC =
 	"    gl_Position = vec4(p, 0.0, 1.0);\n"
 	"}\n";
 
-/* Core 3.3 Col-Shut1px / Col-Shut2px / Full-Shut + Linear-Light Crosstalk Cancellation Fragment Shader */
+/* Core 3.3 Col-Shut1px / Col-Shut2px / Full-Shut / Full-SBS (3840x1080) + Linear-Light Crosstalk Cancel */
 static const char *STEREO_FS_SRC =
 	"#version 330 core\n"
 	"in vec2 v_uv;\n"
@@ -228,6 +256,9 @@ static const char *STEREO_FS_SRC =
 	"uniform int u_col_mode;\n"
 	"uniform int u_cal_card;\n"
 	"uniform float u_xtalk;\n"
+	"uniform int u_win_w;\n"
+	"uniform int u_win_h;\n"
+	"uniform int u_sbs_1080;\n"
 	"\n"
 	"vec3 srgb_to_lin(vec3 c) {\n"
 	"    bvec3 lo = lessThanEqual(c, vec3(0.04045));\n"
@@ -250,7 +281,66 @@ static const char *STEREO_FS_SRC =
 	"    return lin_to_srgb(comp);\n"
 	"}\n"
 	"\n"
+	"vec3 draw_cal_card(vec2 uv, int eye) {\n"
+	"    vec2 p = vec2(uv.x, 1.0 - uv.y);\n"
+	"    vec3 col = vec3(0.03, 0.03, 0.04);\n"
+	"    if ((abs(p.x - 0.5) < 0.002 && abs(p.y - 0.5) < 0.05) ||\n"
+	"        (abs(p.y - 0.5) < 0.003 && abs(p.x - 0.5) < 0.03)) {\n"
+	"        col = vec3(0.0, 0.85, 0.35);\n"
+	"    }\n"
+	"    if (eye == 0) {\n"
+	"        bool stem = (p.x >= 0.22 && p.x <= 0.26 && p.y >= 0.34 && p.y <= 0.66);\n"
+	"        bool foot = (p.x >= 0.22 && p.x <= 0.36 && p.y >= 0.60 && p.y <= 0.66);\n"
+	"        if (stem || foot) col = vec3(0.95);\n"
+	"        if (p.x >= 0.08 && p.x <= 0.19 && p.y >= 0.38 && p.y <= 0.62) {\n"
+	"            int bar = int(floor((p.x - 0.08) * 60.0)) & 1;\n"
+	"            col = (bar == 0) ? vec3(0.95) : vec3(0.0);\n"
+	"        }\n"
+	"    } else {\n"
+	"        bool stem = (p.x >= 0.64 && p.x <= 0.68 && p.y >= 0.34 && p.y <= 0.66);\n"
+	"        bool topb = (p.x >= 0.64 && p.x <= 0.77 && p.y >= 0.34 && p.y <= 0.39);\n"
+	"        bool midb = (p.x >= 0.64 && p.x <= 0.77 && p.y >= 0.48 && p.y <= 0.53);\n"
+	"        bool rbar = (p.x >= 0.73 && p.x <= 0.77 && p.y >= 0.34 && p.y <= 0.53);\n"
+	"        float dx = p.x - 0.68;\n"
+	"        float dy = p.y - 0.50;\n"
+	"        bool leg = (p.y >= 0.50 && p.y <= 0.66 && abs(dx - 0.55 * dy) < 0.022);\n"
+	"        if (stem || topb || midb || rbar || leg) col = vec3(0.95);\n"
+	"        if (p.x >= 0.81 && p.x <= 0.92 && p.y >= 0.38 && p.y <= 0.62) {\n"
+	"            int bar = int(floor((p.x - 0.81) * 60.0)) & 1;\n"
+	"            col = (bar == 0) ? vec3(0.95) : vec3(0.0);\n"
+	"        }\n"
+	"    }\n"
+	"    return col;\n"
+	"}\n"
+	"\n"
 	"void main() {\n"
+	"    if (u_col_mode == 3) {\n"
+	"        /* Full-SBS (3840x1080 exact 16:9+16:9 letterbox when u_sbs_1080!=0, or full height) */\n"
+	"        float y_uv = v_uv.y;\n"
+	"        if (u_sbs_1080 != 0 && u_win_w > 0 && u_win_h > 0) {\n"
+	"            float target_h = float(u_win_w) * (9.0 / 32.0); /* 1080 px at 3840 wide */\n"
+	"            if (float(u_win_h) > target_h + 1.5) {\n"
+	"                float frac = target_h / float(u_win_h);\n"
+	"                float y0 = 0.5 * (1.0 - frac);\n"
+	"                if (v_uv.y < y0 || v_uv.y > (1.0 - y0)) {\n"
+	"                    fragColor = vec4(0.0, 0.0, 0.0, 1.0);\n"
+	"                    return;\n"
+	"                }\n"
+	"                y_uv = (v_uv.y - y0) / frac;\n"
+	"            }\n"
+	"        }\n"
+	"        bool is_right_half = (v_uv.x >= 0.5);\n"
+	"        vec2 sub_uv = vec2(is_right_half ? (v_uv.x - 0.5) * 2.0 : v_uv.x * 2.0, y_uv);\n"
+	"        if (u_cal_card != 0) {\n"
+	"            int ce = is_right_half ? (u_disp_eye ^ 1) : u_disp_eye;\n"
+	"            fragColor = vec4(draw_cal_card(sub_uv, ce), 1.0);\n"
+	"            return;\n"
+	"        }\n"
+	"        vec3 col = is_right_half ? textureLod(u_tex_other, sub_uv, 0.0).rgb\n"
+	"                                 : textureLod(u_tex_self,  sub_uv, 0.0).rgb;\n"
+	"        fragColor = vec4(col, 1.0);\n"
+	"        return;\n"
+	"    }\n"
 	"    if (u_col_mode < 2) {\n"
 	"        int px = int(gl_FragCoord.x);\n"
 	"        int colBit = (px >> u_col_mode) & 1;\n"
@@ -260,40 +350,201 @@ static const char *STEREO_FS_SRC =
 	"        }\n"
 	"    }\n"
 	"    if (u_cal_card != 0) {\n"
-	"        vec2 p = vec2(v_uv.x, 1.0 - v_uv.y);\n"
-	"        vec3 col = vec3(0.03, 0.03, 0.04);\n"
-	"        if ((abs(p.x - 0.5) < 0.002 && abs(p.y - 0.5) < 0.05) ||\n"
-	"            (abs(p.y - 0.5) < 0.003 && abs(p.x - 0.5) < 0.03)) {\n"
-	"            col = vec3(0.0, 0.85, 0.35);\n"
-	"        }\n"
-	"        if (u_disp_eye == 0) {\n"
-	"            bool stem = (p.x >= 0.22 && p.x <= 0.26 && p.y >= 0.34 && p.y <= 0.66);\n"
-	"            bool foot = (p.x >= 0.22 && p.x <= 0.36 && p.y >= 0.60 && p.y <= 0.66);\n"
-	"            if (stem || foot) col = vec3(0.95);\n"
-	"            if (p.x >= 0.08 && p.x <= 0.19 && p.y >= 0.38 && p.y <= 0.62) {\n"
-	"                int bar = int(floor((p.x - 0.08) * 60.0)) & 1;\n"
-	"                col = (bar == 0) ? vec3(0.95) : vec3(0.0);\n"
-	"            }\n"
-	"        } else {\n"
-	"            bool stem = (p.x >= 0.64 && p.x <= 0.68 && p.y >= 0.34 && p.y <= 0.66);\n"
-	"            bool topb = (p.x >= 0.64 && p.x <= 0.77 && p.y >= 0.34 && p.y <= 0.39);\n"
-	"            bool midb = (p.x >= 0.64 && p.x <= 0.77 && p.y >= 0.48 && p.y <= 0.53);\n"
-	"            bool rbar = (p.x >= 0.73 && p.x <= 0.77 && p.y >= 0.34 && p.y <= 0.53);\n"
-	"            float dx = p.x - 0.68;\n"
-	"            float dy = p.y - 0.50;\n"
-	"            bool leg = (p.y >= 0.50 && p.y <= 0.66 && abs(dx - 0.55 * dy) < 0.022);\n"
-	"            if (stem || topb || midb || rbar || leg) col = vec3(0.95);\n"
-	"            if (p.x >= 0.81 && p.x <= 0.92 && p.y >= 0.38 && p.y <= 0.62) {\n"
-	"                int bar = int(floor((p.x - 0.81) * 60.0)) & 1;\n"
-	"                col = (bar == 0) ? vec3(0.95) : vec3(0.0);\n"
-	"            }\n"
-	"        }\n"
-	"        fragColor = vec4(col, 1.0);\n"
+	"        fragColor = vec4(draw_cal_card(v_uv, u_disp_eye), 1.0);\n"
 	"        return;\n"
 	"    }\n"
 	"    vec3 cSelf  = textureLod(u_tex_self,  v_uv, 0.0).rgb;\n"
 	"    vec3 cOther = textureLod(u_tex_other, v_uv, 0.0).rgb;\n"
 	"    fragColor = vec4(cancel_xtalk(cSelf, cOther, u_xtalk), 1.0);\n"
+	"}\n";
+
+/* DIBR Pass 1: Depth Linearization (MC D32F GL_ZERO_TO_ONE or DA-V2 R32F) + Variance-Clipped
+ * Joint-Bilateral Temporal Depth Stabilization + 1px Foreground Edge Dilation -> RG16F */
+static const char *DIBR_STAB_FS_SRC =
+	"#version 330 core\n"
+	"in vec2 v_uv;\n"
+	"out vec2 outDepth;\n"
+	"uniform sampler2D u_color_cur;\n"
+	"uniform sampler2D u_color_prev;\n"
+	"uniform sampler2D u_depth_src;\n"
+	"uniform sampler2D u_depth_prev;\n"
+	"uniform int u_depth_mode;   /* 0=MC D32F hardware Z, 1=Depth Anything V2 normalized [0..1] */\n"
+	"uniform float u_proj_m22;\n"
+	"uniform float u_proj_m32;\n"
+	"uniform float u_stab_alpha;\n"
+	"uniform int u_has_hist;\n"
+	"uniform float u_texel_x;\n"
+	"uniform float u_texel_y;\n"
+	"\n"
+	"float read_inv_z(vec2 uv) {\n"
+	"    float raw = textureLod(u_depth_src, uv, 0.0).r;\n"
+	"    if (u_depth_mode == 1) {\n"
+	"        /* Depth Anything V2 relative inverse depth [0=sky/far .. 1=near] mapped to [0 .. 2.2] */\n"
+	"        return clamp(raw * 2.2, 0.0, 2.5);\n"
+	"    }\n"
+	"    /* Exact GL_ZERO_TO_ONE perspective inverse distance: 1/dist = (z_ndc + m22) / m32 */\n"
+	"    float denom = (abs(u_proj_m32) > 1e-6) ? u_proj_m32 : 0.05;\n"
+	"    return clamp((raw + u_proj_m22) / denom, 0.0, 6.0);\n"
+	"}\n"
+	"\n"
+	"void main() {\n"
+	"    float d_c = read_inv_z(v_uv);\n"
+	"    float d_sum = 0.0, d_sq = 0.0, d_max = d_c;\n"
+	"    for (int dy = -1; dy <= 1; dy++) {\n"
+	"        for (int dx = -1; dx <= 1; dx++) {\n"
+	"            vec2 o = vec2(float(dx) * u_texel_x, float(dy) * u_texel_y);\n"
+	"            float d = read_inv_z(v_uv + o);\n"
+	"            d_sum += d;\n"
+	"            d_sq  += d * d;\n"
+	"            d_max  = max(d_max, d);\n"
+	"        }\n"
+	"    }\n"
+	"    float d_mean = d_sum * (1.0 / 9.0);\n"
+	"    float d_var  = max(0.0, d_sq * (1.0 / 9.0) - d_mean * d_mean);\n"
+	"    float d_std  = sqrt(d_var);\n"
+	"    float d_stab = d_c;\n"
+	"    if (u_has_hist != 0 && u_stab_alpha > 1e-3) {\n"
+	"        float d_prev = textureLod(u_depth_prev, v_uv, 0.0).r;\n"
+	"        vec3 c_cur   = textureLod(u_color_cur,  v_uv, 0.0).rgb;\n"
+	"        vec3 c_prev  = textureLod(u_color_prev, v_uv, 0.0).rgb;\n"
+	"        float d_lo   = max(0.0, d_mean - 1.5 * d_std - 0.02);\n"
+	"        float d_hi   = d_mean + 1.5 * d_std + 0.02;\n"
+	"        float d_clip = clamp(d_prev, d_lo, d_hi);\n"
+	"        float cdiff  = length(c_cur - c_prev);\n"
+	"        float ddiff  = abs(d_c - d_prev);\n"
+	"        float w_hist = clamp(u_stab_alpha, 0.0, 0.95) * exp(-cdiff * 14.0) * exp(-ddiff * 10.0);\n"
+	"        d_stab = mix(d_c, d_clip, w_hist);\n"
+	"    }\n"
+	"    float d_dil = (d_max - d_stab > 0.06) ? d_max : d_stab;\n"
+	"    outDepth = vec2(d_stab, d_dil);\n"
+	"}\n";
+
+/* DIBR Pass 2: Foreground-Priority 32-Step Inverse Disparity Search + 3-Step Bisection +
+ * Disocclusion Hole Mask (alpha=1.0 valid, alpha=0.0 disocclusion hole -> NEVER smears FG!) */
+static const char *DIBR_WARP_FS_SRC =
+	"#version 330 core\n"
+	"in vec2 v_uv;\n"
+	"out vec4 outWarp;\n"
+	"uniform sampler2D u_color;\n"
+	"uniform sampler2D u_stab_depth;\n"
+	"uniform float u_eye_sign;   /* -1.0 = Left, +1.0 = Right */\n"
+	"uniform float u_disp_scale; /* m00 * eff_ipd * 0.25 */\n"
+	"uniform float u_inv_conv;   /* 1.0 / conv */\n"
+	"uniform float u_max_shift;  /* <= 0.0325 UV per eye (6.5% total sep) */\n"
+	"\n"
+	"float calc_shift(float inv_z) {\n"
+	"    float s = -u_eye_sign * u_disp_scale * (inv_z - u_inv_conv);\n"
+	"    return clamp(s, -u_max_shift, u_max_shift);\n"
+	"}\n"
+	"\n"
+	"void main() {\n"
+	"    const int STEPS = 32;\n"
+	"    float span = 2.0 * u_max_shift;\n"
+	"    float dx = span / float(STEPS);\n"
+	"    float x_start = v_uv.x - u_max_shift;\n"
+	"    float best_src = -1.0;\n"
+	"    float best_d = -1.0;\n"
+	"    float bg_src = clamp(v_uv.x + u_eye_sign * u_disp_scale * u_inv_conv, 0.0, 1.0);\n"
+	"    float bg_d = 1e6;\n"
+	"\n"
+	"    float x0 = clamp(x_start, 0.0, 1.0);\n"
+	"    float d0 = textureLod(u_stab_depth, vec2(x0, v_uv.y), 0.0).g;\n"
+	"    float f0 = x0 + calc_shift(d0) - v_uv.x;\n"
+	"    for (int i = 1; i <= STEPS; i++) {\n"
+	"        float x1 = clamp(x_start + float(i) * dx, 0.0, 1.0);\n"
+	"        float d1 = textureLod(u_stab_depth, vec2(x1, v_uv.y), 0.0).g;\n"
+	"        float f1 = x1 + calc_shift(d1) - v_uv.x;\n"
+	"        if (d1 < bg_d) { bg_d = d1; bg_src = x1; }\n"
+	"        if ((f0 <= 0.0 && f1 >= 0.0) || (f0 >= 0.0 && f1 <= 0.0)) {\n"
+	"            /* Reject stretched depth-cliff bridges (disocclusion gap between FG and BG!) */\n"
+	"            float jump = abs(d1 - d0);\n"
+	"            float avg_d = 0.5 * (d0 + d1);\n"
+	"            if (jump < max(0.18, avg_d * 0.45)) {\n"
+	"                float lo = x0, hi = x1, flo = f0;\n"
+	"                for (int b = 0; b < 3; b++) {\n"
+	"                    float mid = 0.5 * (lo + hi);\n"
+	"                    float dm  = textureLod(u_stab_depth, vec2(mid, v_uv.y), 0.0).g;\n"
+	"                    float fm  = mid + calc_shift(dm) - v_uv.x;\n"
+	"                    if ((flo <= 0.0 && fm <= 0.0) || (flo >= 0.0 && fm >= 0.0)) { lo = mid; flo = fm; }\n"
+	"                    else { hi = mid; }\n"
+	"                }\n"
+	"                float xm = 0.5 * (lo + hi);\n"
+	"                float dm = textureLod(u_stab_depth, vec2(xm, v_uv.y), 0.0).g;\n"
+	"                if (dm > best_d) { best_d = dm; best_src = xm; }\n"
+	"            }\n"
+	"        }\n"
+	"        x0 = x1; d0 = d1; f0 = f1;\n"
+	"    }\n"
+	"    if (best_src >= 0.0) {\n"
+	"        vec3 col = textureLod(u_color, vec2(best_src, v_uv.y), 0.0).rgb;\n"
+	"        outWarp = vec4(col, 1.0);\n"
+	"    } else {\n"
+	"        vec3 bg = textureLod(u_color, vec2(bg_src, v_uv.y), 0.0).rgb;\n"
+	"        outWarp = vec4(bg, 0.0); /* alpha=0 signals occlusion inpainting pass */\n"
+	"    }\n"
+	"}\n";
+
+/* DIBR Pass 3: Depth-Aware Background-Biased Multi-Scale Occlusion Reconstruction & Inpainting */
+static const char *DIBR_INPAINT_FS_SRC =
+	"#version 330 core\n"
+	"in vec2 v_uv;\n"
+	"out vec4 outEye;\n"
+	"uniform sampler2D u_warp_tex;\n"
+	"uniform sampler2D u_stab_depth;\n"
+	"uniform float u_texel_x;\n"
+	"uniform float u_texel_y;\n"
+	"\n"
+	"void main() {\n"
+	"    vec4 center = textureLod(u_warp_tex, v_uv, 0.0);\n"
+	"    if (center.a >= 0.99) {\n"
+	"        outEye = vec4(center.rgb, 1.0);\n"
+	"        return;\n"
+	"    }\n"
+	"    /* Multi-scale directional scan: find valid neighbors & strictly favor BACKGROUND (min inv_z) */\n"
+	"    const float RAYS_X[8] = float[8](-1.0, 1.0,  0.0, 0.0, -0.707, 0.707, -0.707, 0.707);\n"
+	"    const float RAYS_Y[8] = float[8]( 0.0, 0.0, -1.0, 1.0, -0.707,-0.707,  0.707, 0.707);\n"
+	"    const float DISTS[9]  = float[9](1.0, 2.0, 4.0, 7.0, 11.0, 16.0, 24.0, 34.0, 48.0);\n"
+	"    vec3  hit_col[8];\n"
+	"    float hit_d[8];\n"
+	"    float hit_dist[8];\n"
+	"    int   hit_ok[8];\n"
+	"    float min_bg_d = 1e6;\n"
+	"    int   any_hit = 0;\n"
+	"\n"
+	"    for (int r = 0; r < 8; r++) {\n"
+	"        hit_ok[r] = 0;\n"
+	"        int max_s = (r < 2) ? 9 : 6; /* Deeper epipolar horizontal reach */\n"
+	"        for (int s = 0; s < max_s; s++) {\n"
+	"            float dist = DISTS[s];\n"
+	"            vec2 suv = clamp(v_uv + vec2(RAYS_X[r] * dist * u_texel_x, RAYS_Y[r] * dist * u_texel_y), 0.0, 1.0);\n"
+	"            vec4 smp = textureLod(u_warp_tex, suv, 0.0);\n"
+	"            if (smp.a >= 0.99) {\n"
+	"                float d = textureLod(u_stab_depth, suv, 0.0).r;\n"
+	"                hit_col[r]  = smp.rgb;\n"
+	"                hit_d[r]    = d;\n"
+	"                hit_dist[r] = dist;\n"
+	"                hit_ok[r]   = 1;\n"
+	"                min_bg_d    = min(min_bg_d, d);\n"
+	"                any_hit     = 1;\n"
+	"                break;\n"
+	"            }\n"
+	"        }\n"
+	"    }\n"
+	"    if (any_hit == 0) {\n"
+	"        outEye = vec4(center.rgb, 1.0);\n"
+	"        return;\n"
+	"    }\n"
+	"    vec3 acc = vec3(0.0);\n"
+	"    float wsum = 0.0;\n"
+	"    for (int r = 0; r < 8; r++) {\n"
+	"        if (hit_ok[r] == 0) continue;\n"
+	"        float epipolar_boost = (r < 2) ? 1.6 : 1.0;\n"
+	"        float w = epipolar_boost * exp(-(hit_d[r] - min_bg_d) * 24.0) / (hit_dist[r] + 0.75);\n"
+	"        acc  += hit_col[r] * w;\n"
+	"        wsum += w;\n"
+	"    }\n"
+	"    vec3 fill = (wsum > 1e-6) ? (acc / wsum) : center.rgb;\n"
+	"    outEye = vec4(fill, 1.0);\n"
 	"}\n";
 
 typedef struct {
@@ -308,7 +559,33 @@ typedef struct {
 	GLint loc_col_mode;
 	GLint loc_cal_card;
 	GLint loc_xtalk;
+	GLint loc_win_w;
+	GLint loc_win_h;
+	GLint loc_sbs_1080;
 } stereo_gl_pipe;
+
+typedef struct {
+	int ok;
+	int w, h;
+	int hist_idx;
+	int has_hist;
+	GLuint fbo;
+	GLuint fbo_down;
+	GLuint prog_stab;
+	GLuint prog_warp;
+	GLuint prog_inpaint;
+	GLuint stab_tex[2];   /* RG16F ping-pong stabilized depth */
+	GLuint prev_col_tex;  /* RGBA8 previous frame color for temporal disocclusion check */
+	GLuint warp_tex;      /* RGBA8 warped eye + hole alpha mask */
+	GLuint eye_tex[2];    /* RGBA8 inpainted Left/Right output textures */
+	GLuint down_tex;      /* RGBA8 518x294 downscale for Depth Anything V2 */
+	GLuint dav2_tex;      /* R32F 518x294 Depth Anything V2 inverse depth */
+	/* Cached uniform locations */
+	GLint s_color_cur, s_color_prev, s_depth_src, s_depth_prev;
+	GLint s_depth_mode, s_proj_m22, s_proj_m32, s_stab_alpha, s_has_hist, s_tx, s_ty;
+	GLint w_color, w_stab_depth, w_eye_sign, w_disp_scale, w_inv_conv, w_max_shift;
+	GLint i_warp_tex, i_stab_depth, i_tx, i_ty;
+} dibr_gl_pipe;
 
 static GLuint compile_shader_stage(GLenum stage, const char *src)
 {
@@ -365,6 +642,9 @@ static int stereo_gl_pipe_init(stereo_gl_pipe *gp)
 	gp->loc_col_mode  = p_glGetUniformLocation(prog, "u_col_mode");
 	gp->loc_cal_card  = p_glGetUniformLocation(prog, "u_cal_card");
 	gp->loc_xtalk     = p_glGetUniformLocation(prog, "u_xtalk");
+	gp->loc_win_w     = p_glGetUniformLocation(prog, "u_win_w");
+	gp->loc_win_h     = p_glGetUniformLocation(prog, "u_win_h");
+	gp->loc_sbs_1080  = p_glGetUniformLocation(prog, "u_sbs_1080");
 
 	p_glGenVertexArrays(1, &gp->vao);
 	p_glGenSamplers(1, &gp->samp_nearest);
@@ -399,7 +679,8 @@ static void stereo_gl_pipe_destroy(stereo_gl_pipe *gp)
 static void stereo_gl_pipe_draw(const stereo_gl_pipe *gp,
                                 GLuint tex_self, GLuint tex_other,
                                 int nearest, int seq_eye, int disp_eye,
-                                int col_mode, int cal_card, float xtalk)
+                                int col_mode, int cal_card, float xtalk,
+                                int win_w, int win_h, int sbs_1080)
 {
 	p_glUseProgram(gp->prog);
 	p_glBindVertexArray(gp->vao);
@@ -408,6 +689,9 @@ static void stereo_gl_pipe_draw(const stereo_gl_pipe *gp,
 	p_glUniform1i(gp->loc_col_mode, col_mode);
 	p_glUniform1i(gp->loc_cal_card, cal_card ? 1 : 0);
 	p_glUniform1f(gp->loc_xtalk, xtalk);
+	p_glUniform1i(gp->loc_win_w, win_w);
+	p_glUniform1i(gp->loc_win_h, win_h);
+	p_glUniform1i(gp->loc_sbs_1080, sbs_1080 ? 1 : 0);
 
 	GLuint samp = nearest ? gp->samp_nearest : gp->samp_linear;
 	p_glActiveTexture(GL_TEXTURE0);
@@ -418,6 +702,220 @@ static void stereo_gl_pipe_draw(const stereo_gl_pipe *gp,
 	p_glBindSampler(1, samp);
 
 	glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+
+static GLuint link_fs_program(const char *fs_src)
+{
+	GLuint vs = compile_shader_stage(GL_VERTEX_SHADER, STEREO_VS_SRC);
+	if (!vs) return 0;
+	GLuint fs = compile_shader_stage(GL_FRAGMENT_SHADER, fs_src);
+	if (!fs) { p_glDeleteShader(vs); return 0; }
+	GLuint prog = p_glCreateProgram();
+	p_glAttachShader(prog, vs);
+	p_glAttachShader(prog, fs);
+	p_glLinkProgram(prog);
+	p_glDeleteShader(vs);
+	p_glDeleteShader(fs);
+	GLint ok = 0;
+	p_glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+	if (!ok) {
+		char log[512];
+		GLsizei n = 0;
+		p_glGetProgramInfoLog(prog, (GLsizei)sizeof log - 1, &n, log);
+		log[n] = '\0';
+		fprintf(stderr, "[nv3d_mc] DIBR program link error: %s\n", log);
+		p_glDeleteProgram(prog);
+		return 0;
+	}
+	return prog;
+}
+
+static int dibr_gl_pipe_init(dibr_gl_pipe *dp)
+{
+	memset(dp, 0, sizeof *dp);
+	dp->prog_stab    = link_fs_program(DIBR_STAB_FS_SRC);
+	dp->prog_warp    = link_fs_program(DIBR_WARP_FS_SRC);
+	dp->prog_inpaint = link_fs_program(DIBR_INPAINT_FS_SRC);
+	if (!dp->prog_stab || !dp->prog_warp || !dp->prog_inpaint) return 0;
+
+	p_glGenFramebuffers(1, &dp->fbo);
+	p_glGenFramebuffers(1, &dp->fbo_down);
+
+	dp->s_color_cur  = p_glGetUniformLocation(dp->prog_stab, "u_color_cur");
+	dp->s_color_prev = p_glGetUniformLocation(dp->prog_stab, "u_color_prev");
+	dp->s_depth_src  = p_glGetUniformLocation(dp->prog_stab, "u_depth_src");
+	dp->s_depth_prev = p_glGetUniformLocation(dp->prog_stab, "u_depth_prev");
+	dp->s_depth_mode = p_glGetUniformLocation(dp->prog_stab, "u_depth_mode");
+	dp->s_proj_m22   = p_glGetUniformLocation(dp->prog_stab, "u_proj_m22");
+	dp->s_proj_m32   = p_glGetUniformLocation(dp->prog_stab, "u_proj_m32");
+	dp->s_stab_alpha = p_glGetUniformLocation(dp->prog_stab, "u_stab_alpha");
+	dp->s_has_hist   = p_glGetUniformLocation(dp->prog_stab, "u_has_hist");
+	dp->s_tx         = p_glGetUniformLocation(dp->prog_stab, "u_texel_x");
+	dp->s_ty         = p_glGetUniformLocation(dp->prog_stab, "u_texel_y");
+	p_glUseProgram(dp->prog_stab);
+	p_glUniform1i(dp->s_color_cur, 0);
+	p_glUniform1i(dp->s_color_prev, 1);
+	p_glUniform1i(dp->s_depth_src, 2);
+	p_glUniform1i(dp->s_depth_prev, 3);
+
+	dp->w_color      = p_glGetUniformLocation(dp->prog_warp, "u_color");
+	dp->w_stab_depth = p_glGetUniformLocation(dp->prog_warp, "u_stab_depth");
+	dp->w_eye_sign   = p_glGetUniformLocation(dp->prog_warp, "u_eye_sign");
+	dp->w_disp_scale = p_glGetUniformLocation(dp->prog_warp, "u_disp_scale");
+	dp->w_inv_conv   = p_glGetUniformLocation(dp->prog_warp, "u_inv_conv");
+	dp->w_max_shift  = p_glGetUniformLocation(dp->prog_warp, "u_max_shift");
+	p_glUseProgram(dp->prog_warp);
+	p_glUniform1i(dp->w_color, 0);
+	p_glUniform1i(dp->w_stab_depth, 1);
+
+	dp->i_warp_tex   = p_glGetUniformLocation(dp->prog_inpaint, "u_warp_tex");
+	dp->i_stab_depth = p_glGetUniformLocation(dp->prog_inpaint, "u_stab_depth");
+	dp->i_tx         = p_glGetUniformLocation(dp->prog_inpaint, "u_texel_x");
+	dp->i_ty         = p_glGetUniformLocation(dp->prog_inpaint, "u_texel_y");
+	p_glUseProgram(dp->prog_inpaint);
+	p_glUniform1i(dp->i_warp_tex, 0);
+	p_glUniform1i(dp->i_stab_depth, 1);
+	p_glUseProgram(0);
+
+	/* Fixed 518x294 downscale + R32F Depth Anything V2 texture */
+	glGenTextures(1, &dp->down_tex);
+	glBindTexture(GL_TEXTURE_2D, dp->down_tex);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 518, 294, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+	glGenTextures(1, &dp->dav2_tex);
+	glBindTexture(GL_TEXTURE_2D, dp->dav2_tex);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_R32F, 518, 294, 0, GL_RED, GL_FLOAT, NULL);
+	glBindTexture(GL_TEXTURE_2D, 0);
+
+	dp->ok = 1;
+	return 1;
+}
+
+static void dibr_gl_pipe_ensure_size(dibr_gl_pipe *dp, int w, int h)
+{
+	if (!dp->ok || w <= 0 || h <= 0) return;
+	if (dp->w == w && dp->h == h && dp->eye_tex[0]) return;
+	if (dp->stab_tex[0])  glDeleteTextures(2, dp->stab_tex);
+	if (dp->prev_col_tex) glDeleteTextures(1, &dp->prev_col_tex);
+	if (dp->warp_tex)     glDeleteTextures(1, &dp->warp_tex);
+	if (dp->eye_tex[0])   glDeleteTextures(2, dp->eye_tex);
+
+	glGenTextures(2, dp->stab_tex);
+	for (int i = 0; i < 2; i++) {
+		glBindTexture(GL_TEXTURE_2D, dp->stab_tex[i]);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RG16F, w, h, 0, GL_RG, GL_HALF_FLOAT, NULL);
+	}
+	glGenTextures(1, &dp->prev_col_tex);
+	glBindTexture(GL_TEXTURE_2D, dp->prev_col_tex);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+
+	glGenTextures(1, &dp->warp_tex);
+	glBindTexture(GL_TEXTURE_2D, dp->warp_tex);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+
+	glGenTextures(2, dp->eye_tex);
+	for (int i = 0; i < 2; i++) {
+		glBindTexture(GL_TEXTURE_2D, dp->eye_tex[i]);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+	}
+	glBindTexture(GL_TEXTURE_2D, 0);
+	dp->w = w;
+	dp->h = h;
+	dp->has_hist = 0;
+	dp->hist_idx = 0;
+}
+
+static void dibr_gl_pipe_destroy(dibr_gl_pipe *dp)
+{
+	if (dp->stab_tex[0])  glDeleteTextures(2, dp->stab_tex);
+	if (dp->prev_col_tex) glDeleteTextures(1, &dp->prev_col_tex);
+	if (dp->warp_tex)     glDeleteTextures(1, &dp->warp_tex);
+	if (dp->eye_tex[0])   glDeleteTextures(2, dp->eye_tex);
+	if (dp->down_tex)     glDeleteTextures(1, &dp->down_tex);
+	if (dp->dav2_tex)     glDeleteTextures(1, &dp->dav2_tex);
+	if (dp->fbo)          p_glDeleteFramebuffers(1, &dp->fbo);
+	if (dp->fbo_down)     p_glDeleteFramebuffers(1, &dp->fbo_down);
+	if (dp->prog_stab)    p_glDeleteProgram(dp->prog_stab);
+	if (dp->prog_warp)    p_glDeleteProgram(dp->prog_warp);
+	if (dp->prog_inpaint) p_glDeleteProgram(dp->prog_inpaint);
+	memset(dp, 0, sizeof *dp);
+}
+
+static void dibr_gl_pipe_run(dibr_gl_pipe *dp, const stereo_gl_pipe *sp,
+                             GLuint color_tex, GLuint depth_tex, int w, int h,
+                             int depth_mode, float m00, float m22, float m32,
+                             float ipd, float conv, float stab_alpha)
+{
+	dibr_gl_pipe_ensure_size(dp, w, h);
+	if (!dp->ok || !dp->eye_tex[0]) return;
+
+	int cur = dp->hist_idx;
+	int prev = cur ^ 1;
+	float tx = 1.0f / (float)w;
+	float ty = 1.0f / (float)h;
+
+	p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, dp->fbo);
+	p_glBindVertexArray(sp->vao);
+	glViewport(0, 0, w, h);
+
+	/* Pass 1: Linearize depth + Temporal Depth Stabilization -> stab_tex[cur] */
+	p_glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dp->stab_tex[cur], 0);
+	p_glUseProgram(dp->prog_stab);
+	p_glUniform1i(dp->s_depth_mode, depth_mode ? 1 : 0);
+	p_glUniform1f(dp->s_proj_m22, m22);
+	p_glUniform1f(dp->s_proj_m32, m32);
+	p_glUniform1f(dp->s_stab_alpha, stab_alpha);
+	p_glUniform1i(dp->s_has_hist, dp->has_hist ? 1 : 0);
+	p_glUniform1f(dp->s_tx, tx);
+	p_glUniform1f(dp->s_ty, ty);
+
+	p_glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, color_tex);          p_glBindSampler(0, sp->samp_nearest);
+	p_glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, dp->prev_col_tex);   p_glBindSampler(1, sp->samp_nearest);
+	p_glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, depth_tex);          p_glBindSampler(2, depth_mode ? sp->samp_linear : sp->samp_nearest);
+	p_glActiveTexture(GL_TEXTURE3); glBindTexture(GL_TEXTURE_2D, dp->stab_tex[prev]); p_glBindSampler(3, sp->samp_nearest);
+	glDrawArrays(GL_TRIANGLES, 0, 3);
+
+	/* Compute safe GDC 2011 stereo disparity scale (<= 6.5% total screen width = 0.0325 UV/eye) */
+	float abs_m00 = fabsf(m00) > 0.20f ? fabsf(m00) : 0.803f;
+	float safe_conv = conv > 0.50f ? conv : 2.0f;
+	float inv_conv = (depth_mode == 1) ? 0.45f : (1.0f / safe_conv);
+	float disp_scale = (depth_mode == 1)
+	                   ? fminf(0.028f, fabsf(ipd) * 0.14f)
+	                   : (abs_m00 * fabsf(ipd) * 0.25f);
+	float max_shift = 0.0325f;
+
+	/* Pass 2 & Pass 3 for Left (eye=0, sign=-1) and Right (eye=1, sign=+1) */
+	for (int e = 0; e < 2; e++) {
+		float esign = (e == 0) ? -1.0f : 1.0f;
+		p_glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dp->warp_tex, 0);
+		p_glUseProgram(dp->prog_warp);
+		p_glUniform1f(dp->w_eye_sign, esign);
+		p_glUniform1f(dp->w_disp_scale, disp_scale);
+		p_glUniform1f(dp->w_inv_conv, inv_conv);
+		p_glUniform1f(dp->w_max_shift, max_shift);
+		p_glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, color_tex);         p_glBindSampler(0, sp->samp_linear);
+		p_glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, dp->stab_tex[cur]); p_glBindSampler(1, sp->samp_linear);
+		glDrawArrays(GL_TRIANGLES, 0, 3);
+
+		p_glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dp->eye_tex[e], 0);
+		p_glUseProgram(dp->prog_inpaint);
+		p_glUniform1f(dp->i_tx, tx);
+		p_glUniform1f(dp->i_ty, ty);
+		p_glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, dp->warp_tex);      p_glBindSampler(0, sp->samp_nearest);
+		p_glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, dp->stab_tex[cur]); p_glBindSampler(1, sp->samp_nearest);
+		glDrawArrays(GL_TRIANGLES, 0, 3);
+	}
+
+	/* Snapshot current color into prev_col_tex for next frame's temporal disocclusion check */
+	p_glBindFramebuffer(GL_READ_FRAMEBUFFER, dp->fbo_down);
+	p_glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color_tex, 0);
+	p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, dp->fbo);
+	p_glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dp->prev_col_tex, 0);
+	p_glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+	p_glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+	p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+
+	dp->hist_idx = prev;
+	dp->has_hist = 1;
 }
 
 enum {
@@ -440,6 +938,11 @@ enum {
 	NV3D_COL_1PX    = 0,
 	NV3D_COL_2PX    = 1,
 	NV3D_COL_FULL   = 2,
+	NV3D_COL_SBS    = 3,
+
+	NV3D_RENDER_DUAL      = 0,
+	NV3D_RENDER_DIBR_Z    = 1,
+	NV3D_RENDER_DIBR_DAV2 = 2,
 
 	NV3D_VRR_VSYNC     = 0,
 	NV3D_VRR_LOCKED    = 1,
@@ -585,8 +1088,11 @@ typedef struct nv3d_ctx {
 	int vrr_reprobe_req;   /* Triggered on F11 fullscreen toggle, resize, or target change */
 	int is_fullscreen;
 
-	/* Published triple-buffered stereo pair (written by Render thread, latched by Present thread) */
+	/* Published triple-buffered stereo pair / DIBR payload (written by Thread 1, latched by Thread 2) */
 	GLuint pub_tex[2];
+	GLuint pub_depth_tex;
+	int pub_is_dibr;
+	float pub_m00, pub_m22, pub_m32, pub_ipd, pub_conv;
 	int pub_w, pub_h;
 	GLsync pub_fence;
 	uint64_t pub_gen;
@@ -606,6 +1112,25 @@ typedef struct nv3d_ctx {
 	int pres_cal_card;
 	int pres_col_mode;
 	float pres_xtalk;
+	int pres_sbs_1080;
+
+	/* DIBR + Temporal Depth Stabilization + Optional Async Depth Anything V2 (Thread 4) */
+	int req_render_mode;
+	float req_stab_alpha;
+	char dav2_dir[512];
+	uint64_t dibr_frames;
+
+	pthread_mutex_t dav2_mtx;
+	pthread_cond_t dav2_cv;
+	pthread_t dav2_thr;
+	int dav2_thr_started;
+	int dav2_stop;
+	int dav2_ready;
+	int dav2_in_pending;
+	int dav2_out_ready;
+	uint8_t *dav2_in_rgba;   /* 518*294*4 */
+	float *dav2_out_depth;   /* 518*294 */
+	double dav2_last_ms;
 
 	/* Decoupled presenter telemetry */
 	double pres_meas_hz;
@@ -624,7 +1149,12 @@ static inline int resolve_seq(int req_seq, double disp_hz)
 
 static inline int clamp_col_mode(int m)
 {
-	return (m >= NV3D_COL_1PX && m <= NV3D_COL_FULL) ? m : NV3D_COL_1PX;
+	return (m >= NV3D_COL_1PX && m <= NV3D_COL_SBS) ? m : NV3D_COL_1PX;
+}
+
+static inline int clamp_render_mode(int m)
+{
+	return (m >= NV3D_RENDER_DUAL && m <= NV3D_RENDER_DIBR_DAV2) ? m : NV3D_RENDER_DUAL;
 }
 
 static inline float clamp_xtalk(float g)
@@ -923,7 +1453,7 @@ static void *nv3d_pacer(void *arg)
 
 	while (1) {
 		pthread_mutex_lock(&nv->mtx);
-		while (!nv->die && !nv->want_enabled) {
+		while (!nv->die && (!nv->want_enabled || nv->pres_col_mode == NV3D_COL_SBS)) {
 			if (nv->hw_enabled) {
 				pthread_mutex_unlock(&nv->mtx);
 				uint8_t cmd_dis[5] = {NVST_CMD_WR, 0x1B, 0x01, 0x00, 0x00};
@@ -1088,7 +1618,7 @@ static void *nv3d_pacer(void *arg)
 		sleep_until_us(deadline, 1400.0);
 
 		pthread_mutex_lock(&nv->mtx);
-		int go = !nv->die && nv->want_enabled && nv->hw_enabled && (nv->hw_seq == seq) && (nv->hw_poll_div == pdiv);
+		int go = !nv->die && nv->want_enabled && nv->hw_enabled && (nv->hw_seq == seq) && (nv->hw_poll_div == pdiv) && (nv->pres_col_mode != NV3D_COL_SBS);
 		double bound = nv->boundary_us;
 		int pflip = nv->parity_flip;
 		pthread_mutex_unlock(&nv->mtx);
@@ -1140,6 +1670,105 @@ static void *nv3d_pacer(void *arg)
 	return NULL;
 }
 
+/* ---- Thread 4: Optional Async Depth Anything V2 TensorRT FP16 Worker (never blocks VRR!) ---- */
+
+typedef void *(*pfn_dav2_open)(const char *, const char *);
+typedef float (*pfn_dav2_infer)(void *, const uint8_t *, float *);
+typedef void  (*pfn_dav2_close)(void *);
+
+static void *nv3d_dav2_thread(void *arg)
+{
+	nv3d_ctx *nv = (nv3d_ctx *)arg;
+	char so_path[640], eng_path[640];
+	pthread_mutex_lock(&nv->dav2_mtx);
+	snprintf(so_path, sizeof so_path, "%s/libnv3d_dav2.so", nv->dav2_dir[0] ? nv->dav2_dir : ".");
+	snprintf(eng_path, sizeof eng_path, "%s/models/dav2_vits_518x294_fp16.engine", nv->dav2_dir[0] ? nv->dav2_dir : ".");
+	pthread_mutex_unlock(&nv->dav2_mtx);
+
+	void *dl = dlopen(so_path, RTLD_NOW | RTLD_LOCAL);
+	if (!dl) {
+		fprintf(stderr, "[nv3d_mc] Depth Anything V2 plugin not found at %s (%s); falling back to exact GPU Z-buffer DIBR\n",
+		        so_path, dlerror());
+		return NULL;
+	}
+	pfn_dav2_open  fn_open  = (pfn_dav2_open)dlsym(dl, "nv3d_dav2_open");
+	pfn_dav2_infer fn_infer = (pfn_dav2_infer)dlsym(dl, "nv3d_dav2_infer_rgba");
+	pfn_dav2_close fn_close = (pfn_dav2_close)dlsym(dl, "nv3d_dav2_close");
+	if (!fn_open || !fn_infer || !fn_close) {
+		fprintf(stderr, "[nv3d_mc] libnv3d_dav2.so missing expected symbols\n");
+		dlclose(dl);
+		return NULL;
+	}
+
+	void *dctx = fn_open(eng_path, NULL);
+	if (!dctx) {
+		fprintf(stderr, "[nv3d_mc] Depth Anything V2 engine open failed (%s); falling back to exact GPU Z-buffer DIBR\n", eng_path);
+		dlclose(dl);
+		return NULL;
+	}
+
+	uint8_t *local_in = malloc(518u * 294u * 4u);
+	float *local_out = malloc(518u * 294u * sizeof(float));
+	if (!local_in || !local_out) {
+		free(local_in);
+		free(local_out);
+		fn_close(dctx);
+		dlclose(dl);
+		return NULL;
+	}
+
+	pthread_mutex_lock(&nv->dav2_mtx);
+	nv->dav2_ready = 1;
+	pthread_mutex_unlock(&nv->dav2_mtx);
+
+	while (1) {
+		pthread_mutex_lock(&nv->dav2_mtx);
+		while (!nv->dav2_stop && !nv->dav2_in_pending) {
+			pthread_cond_wait(&nv->dav2_cv, &nv->dav2_mtx);
+		}
+		if (nv->dav2_stop) {
+			pthread_mutex_unlock(&nv->dav2_mtx);
+			break;
+		}
+		memcpy(local_in, nv->dav2_in_rgba, 518u * 294u * 4u);
+		nv->dav2_in_pending = 0;
+		pthread_mutex_unlock(&nv->dav2_mtx);
+
+		float ms = fn_infer(dctx, local_in, local_out);
+		if (ms >= 0.0f) {
+			pthread_mutex_lock(&nv->dav2_mtx);
+			memcpy(nv->dav2_out_depth, local_out, 518u * 294u * sizeof(float));
+			nv->dav2_out_ready = 1;
+			nv->dav2_last_ms = (double)ms;
+			pthread_mutex_unlock(&nv->dav2_mtx);
+		}
+	}
+
+	pthread_mutex_lock(&nv->dav2_mtx);
+	nv->dav2_ready = 0;
+	pthread_mutex_unlock(&nv->dav2_mtx);
+	free(local_in);
+	free(local_out);
+	fn_close(dctx);
+	dlclose(dl);
+	return NULL;
+}
+
+static void nv3d_ensure_dav2_started(nv3d_ctx *nv)
+{
+	pthread_mutex_lock(&nv->dav2_mtx);
+	if (!nv->dav2_thr_started && !nv->dav2_stop) {
+		if (!nv->dav2_in_rgba)   nv->dav2_in_rgba   = calloc(518u * 294u, 4u);
+		if (!nv->dav2_out_depth) nv->dav2_out_depth = calloc(518u * 294u, sizeof(float));
+		if (nv->dav2_in_rgba && nv->dav2_out_depth) {
+			if (pthread_create(&nv->dav2_thr, NULL, nv3d_dav2_thread, nv) == 0) {
+				nv->dav2_thr_started = 1;
+			}
+		}
+	}
+	pthread_mutex_unlock(&nv->dav2_mtx);
+}
+
 /* Forward declarations for presenter thread */
 int64_t nv3d_predict_slot_packed(nv3d_ctx *nv, int64_t t_now_ns);
 static int64_t nv3d_next_vrr_slot_packed(nv3d_ctx *nv);
@@ -1173,6 +1802,8 @@ static void *nv3d_present_thread(void *arg)
 
 	stereo_gl_pipe pipe;
 	int pipe_ok = stereo_gl_pipe_init(&pipe);
+	dibr_gl_pipe dibr;
+	int dibr_ok = pipe_ok ? dibr_gl_pipe_init(&dibr) : 0;
 	pthread_mutex_lock(&nv->pres_mtx);
 	nv->pres_shader_ok = pipe_ok;
 	pthread_mutex_unlock(&nv->pres_mtx);
@@ -1184,9 +1815,15 @@ static void *nv3d_present_thread(void *arg)
 
 	uint64_t seen_gen = 0;
 	GLuint pend_tex[2] = {0, 0};
+	GLuint pend_depth_tex = 0;
+	int pend_is_dibr = 0;
+	float pend_m00 = 0.803f, pend_m22 = 0.0f, pend_m32 = 0.05f, pend_ipd = 0.16f, pend_conv = 2.0f;
 	int pend_w = 0, pend_h = 0;
 	GLsync pend_fence = NULL;
 	int have_pend = 0;
+	int dav2_has_tex = 0;
+	uint8_t *dav2_stage_rgba = malloc(518u * 294u * 4u);
+	float *dav2_stage_depth = malloc(518u * 294u * sizeof(float));
 
 	int64_t win_start_ns = now_ns();
 	int64_t prev_swap_ns = 0;
@@ -1206,13 +1843,20 @@ static void *nv3d_present_thread(void *arg)
 			pthread_mutex_unlock(&nv->pres_mtx);
 			break;
 		}
-		if (nv->pub_gen != seen_gen && nv->pub_tex[0] && nv->pub_tex[1]) {
+		if (nv->pub_gen != seen_gen && nv->pub_tex[0] && (nv->pub_is_dibr || nv->pub_tex[1])) {
 			if (pend_fence) {
 				p_glDeleteSync(pend_fence);
 				pend_fence = NULL;
 			}
-			pend_tex[0] = nv->pub_tex[0];
-			pend_tex[1] = nv->pub_tex[1];
+			pend_tex[0]    = nv->pub_tex[0];
+			pend_tex[1]    = nv->pub_tex[1];
+			pend_depth_tex = nv->pub_depth_tex;
+			pend_is_dibr   = nv->pub_is_dibr;
+			pend_m00       = nv->pub_m00;
+			pend_m22       = nv->pub_m22;
+			pend_m32       = nv->pub_m32;
+			pend_ipd       = nv->pub_ipd;
+			pend_conv      = nv->pub_conv;
 			pend_w = nv->pub_w;
 			pend_h = nv->pub_h;
 			pend_fence = nv->pub_fence;
@@ -1224,12 +1868,19 @@ static void *nv3d_present_thread(void *arg)
 		int cal_card      = nv->pres_cal_card;
 		int col_mode      = nv->pres_col_mode;
 		float xtalk       = nv->pres_xtalk;
+		int sbs_1080      = nv->pres_sbs_1080;
+		int render_mode   = nv->req_render_mode;
+		float stab_alpha  = nv->req_stab_alpha;
 		double vrr_hz     = nv->req_vrr_hz;
 		int vrr_force     = nv->req_vrr_force;
 		int reprobe       = nv->vrr_reprobe_req;
 		nv->vrr_reprobe_req = 0;
 		int vrr_state     = nv->vrr_state;
 		pthread_mutex_unlock(&nv->pres_mtx);
+
+		if (render_mode == NV3D_RENDER_DIBR_DAV2) {
+			nv3d_ensure_dav2_started(nv);
+		}
 
 		EGLint win_w = 0, win_h = 0;
 		eglQuerySurface(nv->egl_dpy, nv->egl_win_surf, EGL_WIDTH, &win_w);
@@ -1282,11 +1933,73 @@ static void *nv3d_present_thread(void *arg)
 				}
 			}
 			if (done) {
-				nv->ready_tex[0] = pend_tex[0];
-				nv->ready_tex[1] = pend_tex[1];
-				nv->ready_w = pend_w;
-				nv->ready_h = pend_h;
-				nv->ready_valid = 1;
+				if (pend_is_dibr && dibr_ok) {
+					/* Optionally submit 518x294 downscale to async Thread 4 (Depth Anything V2) */
+					int use_dav2 = 0;
+					if (render_mode == NV3D_RENDER_DIBR_DAV2 && dav2_stage_rgba && dav2_stage_depth) {
+						int d_ready = 0, d_busy = 1, d_out = 0;
+						pthread_mutex_lock(&nv->dav2_mtx);
+						d_ready = nv->dav2_ready;
+						d_busy  = nv->dav2_in_pending;
+						if (nv->dav2_out_ready) {
+							memcpy(dav2_stage_depth, nv->dav2_out_depth, 518u * 294u * sizeof(float));
+							nv->dav2_out_ready = 0;
+							d_out = 1;
+						}
+						pthread_mutex_unlock(&nv->dav2_mtx);
+
+						if (d_out) {
+							glBindTexture(GL_TEXTURE_2D, dibr.dav2_tex);
+							glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+							glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 518, 294, GL_RED, GL_FLOAT, dav2_stage_depth);
+							glBindTexture(GL_TEXTURE_2D, 0);
+							dav2_has_tex = 1;
+						}
+						if (d_ready && !d_busy) {
+							p_glBindFramebuffer(GL_READ_FRAMEBUFFER, dibr.fbo);
+							p_glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, pend_tex[0], 0);
+							p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, dibr.fbo_down);
+							p_glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dibr.down_tex, 0);
+							p_glBlitFramebuffer(0, 0, pend_w, pend_h, 0, 0, 518, 294, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+							p_glBindFramebuffer(GL_READ_FRAMEBUFFER, dibr.fbo_down);
+							glPixelStorei(GL_PACK_ALIGNMENT, 1);
+							glReadPixels(0, 0, 518, 294, GL_RGBA, GL_UNSIGNED_BYTE, dav2_stage_rgba);
+							p_glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+							p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+
+							pthread_mutex_lock(&nv->dav2_mtx);
+							memcpy(nv->dav2_in_rgba, dav2_stage_rgba, 518u * 294u * 4u);
+							nv->dav2_in_pending = 1;
+							pthread_cond_signal(&nv->dav2_cv);
+							pthread_mutex_unlock(&nv->dav2_mtx);
+						}
+						use_dav2 = (d_ready && dav2_has_tex) ? 1 : 0;
+					}
+
+					GLuint dtex = use_dav2 ? dibr.dav2_tex : pend_depth_tex;
+					if (dtex) {
+						dibr_gl_pipe_run(&dibr, &pipe, pend_tex[0], dtex, pend_w, pend_h,
+						                 use_dav2, pend_m00, pend_m22, pend_m32,
+						                 pend_ipd, pend_conv, stab_alpha);
+						nv->ready_tex[0] = dibr.eye_tex[0];
+						nv->ready_tex[1] = dibr.eye_tex[1];
+						pthread_mutex_lock(&nv->pres_mtx);
+						nv->dibr_frames++;
+						pthread_mutex_unlock(&nv->pres_mtx);
+					} else {
+						nv->ready_tex[0] = pend_tex[0];
+						nv->ready_tex[1] = pend_tex[0];
+					}
+					nv->ready_w = pend_w;
+					nv->ready_h = pend_h;
+					nv->ready_valid = 1;
+				} else {
+					nv->ready_tex[0] = pend_tex[0];
+					nv->ready_tex[1] = pend_tex[1];
+					nv->ready_w = pend_w;
+					nv->ready_h = pend_h;
+					nv->ready_valid = 1;
+				}
 				have_pend = 0;
 			}
 		}
@@ -1303,8 +2016,8 @@ static void *nv3d_present_thread(void *arg)
 		int is_black = (int)((packed >> 1) & 1LL);
 		int64_t slot_k = packed >> 2;
 
-		/* Atomic stereo-pair latch ONLY on Left-eye non-black boundary -> zero mid-cycle tear */
-		if (nv->ready_valid && (!nv->front_valid || (eye == 0 && !is_black))) {
+		/* Atomic stereo-pair latch on Left-eye boundary (or immediate in Full-SBS) -> zero mid-cycle tear */
+		if (nv->ready_valid && (!nv->front_valid || col_mode == NV3D_COL_SBS || (eye == 0 && !is_black))) {
 			nv->front_tex[0] = nv->ready_tex[0];
 			nv->front_tex[1] = nv->ready_tex[1];
 			nv->front_w = nv->ready_w;
@@ -1316,14 +2029,14 @@ static void *nv3d_present_thread(void *arg)
 		p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
 		glViewport(0, 0, win_w, win_h);
 
-		int disp_eye = swap_eyes ? (eye ^ 1) : eye;
+		int disp_eye = (col_mode == NV3D_COL_SBS) ? (swap_eyes ? 1 : 0) : (swap_eyes ? (eye ^ 1) : eye);
 		if (!is_black && cal_card) {
-			stereo_gl_pipe_draw(&pipe, 0u, 0u, 1, eye, disp_eye, col_mode, 1, 0.0f);
+			stereo_gl_pipe_draw(&pipe, 0u, 0u, 1, eye, disp_eye, col_mode, 1, 0.0f, win_w, win_h, sbs_1080);
 		} else if (!is_black && nv->front_valid && nv->front_tex[0] && nv->front_tex[1]) {
 			GLuint t_self  = nv->front_tex[disp_eye];
 			GLuint t_other = nv->front_tex[disp_eye ^ 1];
-			int nearest = (nv->front_w == win_w && nv->front_h == win_h);
-			stereo_gl_pipe_draw(&pipe, t_self, t_other, nearest, eye, disp_eye, col_mode, 0, xtalk);
+			int nearest = (col_mode != NV3D_COL_SBS && nv->front_w == win_w && nv->front_h == win_h);
+			stereo_gl_pipe_draw(&pipe, t_self, t_other, nearest, eye, disp_eye, col_mode, 0, xtalk, win_w, win_h, sbs_1080);
 		} else {
 			glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
 			glClear(GL_COLOR_BUFFER_BIT);
@@ -1428,6 +2141,9 @@ static void *nv3d_present_thread(void *arg)
 	}
 
 	if (pend_fence) p_glDeleteSync(pend_fence);
+	free(dav2_stage_rgba);
+	free(dav2_stage_depth);
+	dibr_gl_pipe_destroy(&dibr);
 	stereo_gl_pipe_destroy(&pipe);
 	eglMakeCurrent(nv->egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 	return NULL;
@@ -1444,6 +2160,8 @@ nv3d_ctx *nv3d_open(const char *fw_path)
 	pthread_mutex_init(&nv->pres_mtx, NULL);
 	pthread_mutex_init(&nv->pair_mtx, NULL);
 	pthread_cond_init(&nv->pair_cv, NULL);
+	pthread_mutex_init(&nv->dav2_mtx, NULL);
+	pthread_cond_init(&nv->dav2_cv, NULL);
 	nv->req_seq = NV3D_SEQ_ALT;
 	nv->req_disp_hz = 96.0;
 	nv->req_emit_override_hz = 0.0;
@@ -1459,6 +2177,9 @@ nv3d_ctx *nv3d_open(const char *fw_path)
 	nv->pres_swap_eyes = 1;
 	nv->pres_col_mode = NV3D_COL_1PX;
 	nv->pres_xtalk = 0.0f;
+	nv->pres_sbs_1080 = 1;
+	nv->req_render_mode = NV3D_RENDER_DUAL;
+	nv->req_stab_alpha = 0.72f;
 	nv->req_vrr_hz = 96.0;
 	nv->req_vrr_force = 0;
 	nv->vrr_state = NV3D_VRR_PROBING;
@@ -1566,7 +2287,7 @@ int nv3d_test_render_verify(uint32_t tex_l, uint32_t tex_r, int w, int h,
 	GLuint t_self  = (disp_eye == 0) ? tex_l : tex_r;
 	GLuint t_other = (disp_eye == 0) ? tex_r : tex_l;
 	stereo_gl_pipe_draw(&pipe, t_self, t_other, 1, seq_eye & 1, disp_eye,
-	                    clamp_col_mode(col_mode), cal_card ? 1 : 0, clamp_xtalk(xtalk));
+	                    clamp_col_mode(col_mode), cal_card ? 1 : 0, clamp_xtalk(xtalk), w, h, 1);
 	glPixelStorei(GL_PACK_ALIGNMENT, 1);
 	glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, out_rgba);
 	GLenum err = glGetError();
@@ -1576,6 +2297,53 @@ int nv3d_test_render_verify(uint32_t tex_l, uint32_t tex_r, int w, int h,
 	glDeleteTextures(1, &dst_tex);
 	stereo_gl_pipe_destroy(&pipe);
 	return (err == GL_NO_ERROR) ? 0 : -4;
+}
+
+int nv3d_test_dibr_verify(uint32_t color_tex, uint32_t depth_tex, int w, int h,
+                          int depth_mode, float m00, float m22, float m32,
+                          float ipd, float conv, float stab_alpha,
+                          int col_mode, int sbs_1080, uint8_t *out_rgba)
+{
+	if (!out_rgba || w <= 0 || h <= 0) return -1;
+	if (!load_gl_procs()) return -2;
+
+	stereo_gl_pipe sp;
+	dibr_gl_pipe dp;
+	if (!stereo_gl_pipe_init(&sp)) return -3;
+	if (!dibr_gl_pipe_init(&dp)) { stereo_gl_pipe_destroy(&sp); return -4; }
+
+	glDisable(GL_DEPTH_TEST);
+	glDisable(GL_BLEND);
+	glDisable(GL_SCISSOR_TEST);
+	glDisable(GL_CULL_FACE);
+
+	/* Run 2 iterations to exercise both cold-start and temporal depth stabilization history! */
+	for (int iter = 0; iter < 2; iter++) {
+		dibr_gl_pipe_run(&dp, &sp, color_tex, depth_tex, w, h,
+		                 depth_mode, m00, m22, m32, ipd, conv, stab_alpha);
+	}
+
+	GLuint fbo = 0, dst_tex = 0;
+	p_glGenFramebuffers(1, &fbo);
+	glGenTextures(1, &dst_tex);
+	glBindTexture(GL_TEXTURE_2D, dst_tex);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+	p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+	p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dst_tex, 0);
+	glViewport(0, 0, w, h);
+
+	stereo_gl_pipe_draw(&sp, dp.eye_tex[0], dp.eye_tex[1], 0, 0, 0,
+	                    clamp_col_mode(col_mode), 0, 0.0f, w, h, sbs_1080);
+	glPixelStorei(GL_PACK_ALIGNMENT, 1);
+	glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, out_rgba);
+	GLenum err = glGetError();
+
+	p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	p_glDeleteFramebuffers(1, &fbo);
+	glDeleteTextures(1, &dst_tex);
+	dibr_gl_pipe_destroy(&dp);
+	stereo_gl_pipe_destroy(&sp);
+	return (err == GL_NO_ERROR) ? 0 : -5;
 }
 
 void nv3d_set_vrr(nv3d_ctx *nv, double vrr_hz, int vrr_force)
@@ -1795,6 +2563,8 @@ void nv3d_presenter_publish(nv3d_ctx *nv, uint32_t tex_l, uint32_t tex_r, int w,
 	}
 	nv->pub_tex[0] = tex_l;
 	nv->pub_tex[1] = tex_r;
+	nv->pub_depth_tex = 0;
+	nv->pub_is_dibr = 0;
 	nv->pub_w = w;
 	nv->pub_h = h;
 	nv->pub_fence = fence;
@@ -1806,6 +2576,76 @@ void nv3d_presenter_publish(nv3d_ctx *nv, uint32_t tex_l, uint32_t tex_r, int w,
 	pthread_mutex_unlock(&nv->pres_mtx);
 }
 
+void nv3d_presenter_publish_dibr(nv3d_ctx *nv, uint32_t tex_color, uint32_t tex_depth,
+                                 int w, int h, float m00, float m22, float m32,
+                                 float ipd, float conv,
+                                 int swap_eyes, int cal_card, int col_mode, float xtalk)
+{
+	if (!nv || !nv->pres_attached) return;
+	GLsync fence = p_glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+	glFlush();
+
+	pthread_mutex_lock(&nv->pres_mtx);
+	if (nv->pub_fence) {
+		p_glDeleteSync(nv->pub_fence);
+	}
+	nv->pub_tex[0]    = tex_color;
+	nv->pub_tex[1]    = tex_color;
+	nv->pub_depth_tex = tex_depth;
+	nv->pub_is_dibr   = 1;
+	nv->pub_m00       = m00;
+	nv->pub_m22       = m22;
+	nv->pub_m32       = m32;
+	nv->pub_ipd       = ipd;
+	nv->pub_conv      = conv;
+	nv->pub_w = w;
+	nv->pub_h = h;
+	nv->pub_fence = fence;
+	nv->pub_gen++;
+	nv->pres_swap_eyes = swap_eyes ? 1 : 0;
+	nv->pres_cal_card  = cal_card ? 1 : 0;
+	nv->pres_col_mode  = clamp_col_mode(col_mode);
+	nv->pres_xtalk     = clamp_xtalk(xtalk);
+	pthread_mutex_unlock(&nv->pres_mtx);
+}
+
+void nv3d_set_dibr_options(nv3d_ctx *nv, int render_mode, float stab_alpha, int sbs_1080, const char *dav2_dir)
+{
+	if (!nv) return;
+	if (!isfinite(stab_alpha)) stab_alpha = 0.72f;
+	if (stab_alpha < 0.0f) stab_alpha = 0.0f;
+	if (stab_alpha > 0.95f) stab_alpha = 0.95f;
+
+	pthread_mutex_lock(&nv->pres_mtx);
+	nv->req_render_mode = clamp_render_mode(render_mode);
+	nv->req_stab_alpha  = stab_alpha;
+	nv->pres_sbs_1080   = sbs_1080 ? 1 : 0;
+	pthread_mutex_unlock(&nv->pres_mtx);
+
+	if (dav2_dir && *dav2_dir) {
+		pthread_mutex_lock(&nv->dav2_mtx);
+		snprintf(nv->dav2_dir, sizeof nv->dav2_dir, "%s", dav2_dir);
+		pthread_mutex_unlock(&nv->dav2_mtx);
+	}
+}
+
+void nv3d_dibr_stats(nv3d_ctx *nv, double out[6])
+{
+	memset(out, 0, 6 * sizeof(double));
+	if (!nv) return;
+	pthread_mutex_lock(&nv->pres_mtx);
+	out[0] = (double)nv->req_render_mode;
+	out[3] = (double)nv->dibr_frames;
+	out[4] = (double)nv->req_stab_alpha;
+	out[5] = (double)nv->pres_sbs_1080;
+	pthread_mutex_unlock(&nv->pres_mtx);
+
+	pthread_mutex_lock(&nv->dav2_mtx);
+	out[1] = (double)nv->dav2_ready;
+	out[2] = nv->dav2_last_ms;
+	pthread_mutex_unlock(&nv->dav2_mtx);
+}
+
 void nv3d_presenter_set_flags(nv3d_ctx *nv, int swap_eyes, int cal_card, int col_mode, float xtalk)
 {
 	if (!nv) return;
@@ -1815,6 +2655,10 @@ void nv3d_presenter_set_flags(nv3d_ctx *nv, int swap_eyes, int cal_card, int col
 	nv->pres_col_mode  = clamp_col_mode(col_mode);
 	nv->pres_xtalk     = clamp_xtalk(xtalk);
 	pthread_mutex_unlock(&nv->pres_mtx);
+
+	pthread_mutex_lock(&nv->mtx);
+	pthread_cond_signal(&nv->cv);
+	pthread_mutex_unlock(&nv->mtx);
 }
 
 void nv3d_presenter_detach(nv3d_ctx *nv)
@@ -2175,6 +3019,16 @@ void nv3d_close(nv3d_ctx *nv)
 	if (nv->pres_attached) {
 		nv3d_presenter_detach(nv);
 	}
+	if (nv->dav2_thr_started) {
+		pthread_mutex_lock(&nv->dav2_mtx);
+		nv->dav2_stop = 1;
+		pthread_cond_signal(&nv->dav2_cv);
+		pthread_mutex_unlock(&nv->dav2_mtx);
+		pthread_join(nv->dav2_thr, NULL);
+		nv->dav2_thr_started = 0;
+	}
+	free(nv->dav2_in_rgba);
+	free(nv->dav2_out_depth);
 	if (nv->thr_started) {
 		pthread_mutex_lock(&nv->mtx);
 		nv->die = 1;
@@ -2183,6 +3037,8 @@ void nv3d_close(nv3d_ctx *nv)
 		pthread_mutex_unlock(&nv->mtx);
 		pthread_join(nv->thr, NULL);
 	}
+	pthread_mutex_destroy(&nv->dav2_mtx);
+	pthread_cond_destroy(&nv->dav2_cv);
 	pthread_mutex_destroy(&nv->pair_mtx);
 	pthread_cond_destroy(&nv->pair_cv);
 	pthread_mutex_destroy(&nv->pres_mtx);
@@ -2345,6 +3201,39 @@ JNIEXPORT void JNICALL Java_io_github_lasimeri_nv3dvision_NativeEmitter_nClose(
 {
 	(void)env; (void)cls;
 	nv3d_close((nv3d_ctx *)(intptr_t)ptr);
+}
+
+JNIEXPORT void JNICALL Java_io_github_lasimeri_nv3dvision_NativeEmitter_nPresenterPublishDibr(
+	JNIEnv *env, jclass cls, jlong ptr, jint texColor, jint texDepth, jint w, jint h,
+	jfloat m00, jfloat m22, jfloat m32, jfloat ipd, jfloat conv,
+	jboolean swapEyes, jboolean calCard, jint colMode, jfloat xtalk)
+{
+	(void)env; (void)cls;
+	nv3d_presenter_publish_dibr((nv3d_ctx *)(intptr_t)ptr, (uint32_t)texColor, (uint32_t)texDepth,
+	                            (int)w, (int)h, (float)m00, (float)m22, (float)m32,
+	                            (float)ipd, (float)conv,
+	                            swapEyes ? 1 : 0, calCard ? 1 : 0, (int)colMode, (float)xtalk);
+}
+
+JNIEXPORT void JNICALL Java_io_github_lasimeri_nv3dvision_NativeEmitter_nSetDibrOptions(
+	JNIEnv *env, jclass cls, jlong ptr, jint renderMode, jfloat stabAlpha, jboolean sbs1080, jstring jdir)
+{
+	(void)cls;
+	const char *dir = jdir ? (*env)->GetStringUTFChars(env, jdir, NULL) : NULL;
+	nv3d_set_dibr_options((nv3d_ctx *)(intptr_t)ptr, (int)renderMode, (float)stabAlpha,
+	                      sbs1080 ? 1 : 0, dir);
+	if (jdir && dir) (*env)->ReleaseStringUTFChars(env, jdir, dir);
+}
+
+JNIEXPORT void JNICALL Java_io_github_lasimeri_nv3dvision_NativeEmitter_nDibrStats(
+	JNIEnv *env, jclass cls, jlong ptr, jdoubleArray jout)
+{
+	(void)cls;
+	double tmp[6];
+	nv3d_dibr_stats((nv3d_ctx *)(intptr_t)ptr, tmp);
+	if (jout && (*env)->GetArrayLength(env, jout) >= 6) {
+		(*env)->SetDoubleArrayRegion(env, jout, 0, 6, tmp);
+	}
 }
 
 JNIEXPORT jlong JNICALL Java_io_github_lasimeri_nv3dvision_NativeEmitter_nMonoNs(

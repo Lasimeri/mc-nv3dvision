@@ -62,6 +62,7 @@ public final class StereoEngine {
     public static final int SLOT_RENDER_LEFT      = 2;
     public static final int SLOT_RENDER_RIGHT     = 3;
     public static final int SLOT_RENDER_MONO_MENU = 4;
+    public static final int SLOT_RENDER_DIBR      = 5;
 
     private static final int PHASE_IDLE         = 0;
     private static final int PHASE_RENDER_RIGHT = 1;
@@ -92,6 +93,8 @@ public final class StereoEngine {
     private float snapXRot = 0.0f;
     private float snapYRot = 0.0f;
     private float snapM00 = 0.803f;
+    private float snapM22 = 0.0f;
+    private float snapM32 = 0.05f;
     private float lastEffIpd = 0.16f;
     private float smoothCrosshairDist = 4.0f;
     private final Vector3f snapLeft = new Vector3f(-1.0f, 0.0f, 0.0f);
@@ -106,6 +109,10 @@ public final class StereoEngine {
     private GpuFormat texFmt = null;
     private final GpuTexture[][] ringTex = new GpuTexture[RING_SLOTS][2];
     private final int[][] ringGlId = new int[RING_SLOTS][2];
+    private final GpuTexture[] ringDepth = new GpuTexture[RING_SLOTS];
+    private final int[] ringDepthGlId = new int[RING_SLOTS];
+    private GpuFormat depthFmt = null;
+    private GpuTexture[] retiredDepth = null;
     private int writeSlot = 0;
 
     /* Deferred texture retirement on resize so Thread 2 never touches a freed GL ID */
@@ -114,6 +121,7 @@ public final class StereoEngine {
 
     /* Rolling telemetry */
     private final double[] nativeStats = new double[20];
+    private final double[] dibrStats = new double[6];
     private final int[] hwInputBuf = new int[3];
     private long lastStatsPollNs = 0L;
     private long rateWindowStartNs = 0L;
@@ -191,6 +199,8 @@ public final class StereoEngine {
             boolean vrr90 = isVrrLowRateProfile();
             NativeEmitter.presenterSetFlags(nativeHandle, cfg.swapEyes, cfg.calCard,
                     cfg.colMode, cfg.activeXtalk(vrr90));
+            String dav2Dir = configDir != null ? configDir.resolve("nv3dvision").toAbsolutePath().toString() : "";
+            NativeEmitter.setDibrOptions(nativeHandle, cfg.renderMode, cfg.depthStab, cfg.sbsExact1080, dav2Dir);
         }
         if (configDir != null) {
             cfg.save(configDir);
@@ -307,6 +317,7 @@ public final class StereoEngine {
         if (nowNs - lastStatsPollNs >= 100_000_000L && nativeHandle != 0L) {
             lastStatsPollNs = nowNs;
             NativeEmitter.stats(nativeHandle, nativeStats);
+            NativeEmitter.dibrStats(nativeHandle, dibrStats);
             boolean vrr90Now = isVrrLowRateProfile();
             if (vrr90Now != lastVrr90Active) {
                 lastVrr90Active = vrr90Now;
@@ -335,9 +346,19 @@ public final class StereoEngine {
                     cfg.emitOverrideHz, cfg.activePhaseUs(vrr90), effSh);
             NativeEmitter.presenterSetFlags(nativeHandle, cfg.swapEyes, cfg.calCard,
                     cfg.colMode, cfg.activeXtalk(vrr90));
+            String dav2Dir = configDir != null ? configDir.resolve("nv3dvision").toAbsolutePath().toString() : "";
+            NativeEmitter.setDibrOptions(nativeHandle, cfg.renderMode, cfg.depthStab, cfg.sbsExact1080, dav2Dir);
         }
 
         boolean inWorld = renderLevel && mc.isGameLoadFinished() && mc.level != null;
+
+        if (cfg.renderMode != NativeEmitter.RENDER_DUAL) {
+            renderPhase = PHASE_IDLE;
+            hasFrozenPose = false;
+            currentSlotAction = inWorld ? SLOT_RENDER_DIBR : SLOT_RENDER_MONO_MENU;
+            shouldPaceAfterFrame = true;
+            return currentSlotAction;
+        }
 
         if (renderPhase == PHASE_RENDER_RIGHT) {
             renderPhase = PHASE_IDLE;
@@ -384,14 +405,16 @@ public final class StereoEngine {
 
         if (!decoupledAttached && !decoupleFailed && nativeHandle != 0L) {
             NativeEmitter.setVrr(nativeHandle, cfg.vrrSyncHz, cfg.vrrForce);
+            String dav2Dir = configDir != null ? configDir.resolve("nv3dvision").toAbsolutePath().toString() : "";
+            NativeEmitter.setDibrOptions(nativeHandle, cfg.renderMode, cfg.depthStab, cfg.sbsExact1080, dav2Dir);
             int rc = NativeEmitter.presenterAttach(nativeHandle);
             if (rc == 0) {
                 decoupledAttached = true;
                 boolean vrr90 = isVrrLowRateProfile();
                 NativeEmitter.presenterSetFlags(nativeHandle, cfg.swapEyes, cfg.calCard,
                         cfg.colMode, cfg.activeXtalk(vrr90));
-                LOG.info("[nv3dvision] Decoupled VRR-wired Col-Shut1px Present Thread ATTACHED (vrr={}Hz, mode={})",
-                        String.format("%.1f", cfg.vrrSyncHz), cfg.colModeName());
+                LOG.info("[nv3dvision] Decoupled VRR-wired Col-Shut1px Present Thread ATTACHED (vrr={}Hz, mode={}, render={})",
+                        String.format("%.1f", cfg.vrrSyncHz), cfg.colModeName(), cfg.renderModeName());
             } else {
                 decoupleFailed = true;
                 LOG.error("[nv3dvision] Failed to attach decoupled EGL presenter (rc={})", rc);
@@ -399,7 +422,19 @@ public final class StereoEngine {
         }
 
         CommandEncoder enc = RenderSystem.getDevice().createCommandEncoder();
-        if (currentSlotAction == SLOT_RENDER_LEFT) {
+        if (currentSlotAction == SLOT_RENDER_DIBR) {
+            enc.copyTextureToTexture(src, ringTex[writeSlot][0], 0, 0, 0, 0, 0, w, h);
+            int glD = 0;
+            GpuTexture dsrc = mainTarget.getDepthTexture();
+            if (dsrc != null && dsrc.getWidth(0) == w && dsrc.getHeight(0) == h) {
+                ensureRingDepthTextures(w, h, dsrc.getFormat());
+                if (ringDepth[writeSlot] != null) {
+                    enc.copyTextureToTexture(dsrc, ringDepth[writeSlot], 0, 0, 0, 0, 0, w, h);
+                    glD = ringDepthGlId[writeSlot];
+                }
+            }
+            publishCurrentDibrSlot(w, h, glD);
+        } else if (currentSlotAction == SLOT_RENDER_LEFT) {
             enc.copyTextureToTexture(src, ringTex[writeSlot][0], 0, 0, 0, 0, 0, w, h);
         } else if (currentSlotAction == SLOT_RENDER_RIGHT) {
             enc.copyTextureToTexture(src, ringTex[writeSlot][1], 0, 0, 0, 0, 0, w, h);
@@ -408,6 +443,27 @@ public final class StereoEngine {
             enc.copyTextureToTexture(src, ringTex[writeSlot][0], 0, 0, 0, 0, 0, w, h);
             enc.copyTextureToTexture(src, ringTex[writeSlot][1], 0, 0, 0, 0, 0, w, h);
             publishCurrentWriteSlot(w, h);
+        }
+    }
+
+    private void publishCurrentDibrSlot(int w, int h, int glDepth) {
+        int glCol = ringGlId[writeSlot][0];
+        if (decoupledAttached && nativeHandle != 0L && glCol != 0) {
+            boolean vrr90 = isVrrLowRateProfile();
+            NativeEmitter.presenterPublishDibr(nativeHandle, glCol, glDepth, w, h,
+                    snapM00, snapM22, snapM32, lastEffIpd, cfg.convergenceBlocks,
+                    cfg.swapEyes, cfg.calCard, cfg.colMode, cfg.activeXtalk(vrr90));
+        }
+        writeSlot = (writeSlot + 1) % RING_SLOTS;
+        pairCountWindow++;
+
+        if (retiredTex != null && --retireCountdown <= 0) {
+            closeRingArray(retiredTex);
+            retiredTex = null;
+            if (retiredDepth != null) {
+                closeDepthArray(retiredDepth);
+                retiredDepth = null;
+            }
         }
     }
 
@@ -425,6 +481,10 @@ public final class StereoEngine {
         if (retiredTex != null && --retireCountdown <= 0) {
             closeRingArray(retiredTex);
             retiredTex = null;
+            if (retiredDepth != null) {
+                closeDepthArray(retiredDepth);
+                retiredDepth = null;
+            }
         }
     }
 
@@ -501,7 +561,15 @@ public final class StereoEngine {
     }
 
     public void applyCameraStereo(Camera camera, CameraRenderState state) {
-        if (!isRenderingStereoEye() || state == null) return;
+        if (state == null) return;
+        if (currentSlotAction == SLOT_RENDER_DIBR) {
+            snapM00 = state.projectionMatrix.m00();
+            snapM22 = state.projectionMatrix.m22();
+            snapM32 = state.projectionMatrix.m32();
+            lastEffIpd = computeSafeEffectiveIpd(snapM00);
+            return;
+        }
+        if (!isRenderingStereoEye()) return;
 
         int eye = activeEyeIndex();
         float eyeSign = (eye == 0) ? -1.0f : 1.0f;
@@ -515,6 +583,8 @@ public final class StereoEngine {
             snapViewRot.set(state.viewRotationMatrix);
             snapProj.set(state.projectionMatrix);
             snapM00 = state.projectionMatrix.m00();
+            snapM22 = state.projectionMatrix.m22();
+            snapM32 = state.projectionMatrix.m32();
             lastEffIpd = computeSafeEffectiveIpd(snapM00);
             hasFrozenPose = true;
         } else if (hasFrozenPose) {
@@ -630,6 +700,9 @@ public final class StereoEngine {
     public boolean statHarmonic()     { return nativeStats[9] > 0.5 || !hasEmitter(); }
     public boolean statP1431InSpec()  { return nativeStats[10] > 0.5 || !hasEmitter(); }
     public double statReacquires()    { return nativeStats[11]; }
+    public boolean statDav2Ready()    { return dibrStats[1] > 0.5; }
+    public double statDav2Ms()        { return dibrStats[2]; }
+    public double statDibrFrames()    { return dibrStats[3]; }
 
     public String vrrBadge() {
         return switch (statVrrState()) {
@@ -685,6 +758,37 @@ public final class StereoEngine {
         writeSlot = 0;
     }
 
+    private void ensureRingDepthTextures(int w, int h, GpuFormat fmt) {
+        if (depthFmt == fmt && ringDepth[0] != null && ringDepth[0].getWidth(0) == w && ringDepth[0].getHeight(0) == h) {
+            return;
+        }
+        if (ringDepth[0] != null) {
+            if (retiredDepth != null) closeDepthArray(retiredDepth);
+            retiredDepth = new GpuTexture[RING_SLOTS];
+            for (int s = 0; s < RING_SLOTS; s++) {
+                retiredDepth[s] = ringDepth[s];
+                ringDepth[s] = null;
+                ringDepthGlId[s] = 0;
+            }
+            if (retireCountdown <= 0) retireCountdown = 3;
+        }
+        GpuDevice dev = RenderSystem.getDevice();
+        for (int s = 0; s < RING_SLOTS; s++) {
+            ringDepth[s] = dev.createTexture("nv3d_depth_" + s, TEX_USAGE, fmt, w, h, 1, 1);
+            ringDepthGlId[s] = glTexId(ringDepth[s]);
+        }
+        depthFmt = fmt;
+    }
+
+    private static void closeDepthArray(GpuTexture[] arr) {
+        for (int s = 0; s < arr.length; s++) {
+            if (arr[s] != null) {
+                arr[s].close();
+                arr[s] = null;
+            }
+        }
+    }
+
     private static void closeRingArray(GpuTexture[][] arr) {
         for (int s = 0; s < arr.length; s++) {
             for (int e = 0; e < 2; e++) {
@@ -698,13 +802,19 @@ public final class StereoEngine {
 
     private void releaseGpuResources() {
         closeRingArray(ringTex);
+        closeDepthArray(ringDepth);
         if (retiredTex != null) {
             closeRingArray(retiredTex);
             retiredTex = null;
         }
+        if (retiredDepth != null) {
+            closeDepthArray(retiredDepth);
+            retiredDepth = null;
+        }
         texW = 0;
         texH = 0;
         texFmt = null;
+        depthFmt = null;
     }
 
     private static double queryMonitorHz(Minecraft mc) {

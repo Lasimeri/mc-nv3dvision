@@ -24,7 +24,7 @@ DEPS="$BUILD/deps"
 CLASSES="$BUILD/classes"
 NATIVE_OUT="$CLASSES/assets/nv3dvision/native"
 DIST="$ROOT/dist"
-OUT_JAR="$DIST/nv3dvision-4.5.7+mc26.3.jar"
+OUT_JAR="$DIST/nv3dvision-4.6.0+mc26.3.jar"
 
 mkdir -p "$DEPS" "$CLASSES" "$DIST"
 
@@ -66,7 +66,17 @@ gcc -O3 -march=native -fPIC -shared -Wall -Wextra -Werror \
   -I/usr/include/libusb-1.0 \
   "$ROOT/native/nv3d_mc.c" \
   -o "$NATIVE_OUT/libnv3d_mc.so" \
-  -lusb-1.0 -lEGL -lGL -lm -lpthread
+  -lusb-1.0 -lEGL -lGL -lm -lpthread -ldl
+
+# 4b. Optionally compile CUDA + TensorRT 10.13 Depth Anything V2 plugin (never bundled in git)
+NVCC="${NVCC:-/opt/cuda/bin/nvcc}"
+if [ -x "$NVCC" ] && [ -f "$ROOT/native/nv3d_dav2.cu" ]; then
+  mkdir -p "$MC_DIR/config/nv3dvision"
+  "$NVCC" -O3 -arch="${CUDA_ARCH:-sm_86}" -Xcompiler "-fPIC -Wall -Wextra -Werror" -shared \
+    "$ROOT/native/nv3d_dav2.cu" \
+    -o "$MC_DIR/config/nv3dvision/libnv3d_dav2.so" -ldl
+  echo "Built optional Depth Anything V2 plugin: $MC_DIR/config/nv3dvision/libnv3d_dav2.so"
+fi
 
 # 5. Optionally bundle user-supplied nvstusb.fw into local JAR only (never stored in git)
 FW_CAND="${NVST_FW:-}"

@@ -24,14 +24,17 @@ public final class StereoConfig {
     private static final Logger LOG = LoggerFactory.getLogger("nv3dvision");
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
 
-    public int schemaVersion = 13;
+    public int schemaVersion = 14;
     public boolean enabled = true;
     public double targetGameFps = 30.0;
     public int seqMode = NativeEmitter.SEQ_ALT;
     public double emitOverrideHz = 0.0;              /* 0 = VRR-PLL crystal-immune sync (48.00 Hz USB on 96.00 Hz IR) */
     public double vrrSyncHz = 96.0;                  /* 96.00 Hz VRR Alt (48.00 Hz/eye) + 30.00 FPS/eye in-game */
     public boolean vrrForce = false;                 /* true = skip windowed quantization fallback */
-    public int colMode = NativeEmitter.COL_SHUT_1PX; /* 0=Col-Shut1px, 1=Col-Shut2px, 2=Full-Shut */
+    public int colMode = NativeEmitter.COL_SHUT_1PX; /* 0=Col-Shut1px, 1=Col-Shut2px, 2=Full-Shut, 3=Full-SBS */
+    public int renderMode = NativeEmitter.RENDER_DUAL; /* 0=Dual-Pass, 1=Single-Pass DIBR (GPU Z), 2=DIBR (Depth Anything V2) */
+    public float depthStab = 0.72f;                  /* Temporal depth stabilization strength [0.0..0.95] */
+    public boolean sbsExact1080 = true;              /* true = exact 3840x1080 1:1 letterbox in Full-SBS */
 
     /* Dual optically calibrated G70NC profiles (100.00 Hz VRR default, zero xtalk pedestal lift) */
     public double phaseUs90 = 14250.0;               /* 90-100 Hz VRR lock */
@@ -75,9 +78,15 @@ public final class StereoConfig {
         if (seqMode < NativeEmitter.SEQ_HOLD2 || seqMode > NativeEmitter.SEQ_AUTO) {
             seqMode = NativeEmitter.SEQ_AUTO;
         }
-        if (colMode < NativeEmitter.COL_SHUT_1PX || colMode > NativeEmitter.COL_FULL_SHUT) {
+        if (colMode < NativeEmitter.COL_SHUT_1PX || colMode > NativeEmitter.COL_FULL_SBS) {
             colMode = NativeEmitter.COL_SHUT_1PX;
         }
+        if (renderMode < NativeEmitter.RENDER_DUAL || renderMode > NativeEmitter.RENDER_DIBR_DAV2) {
+            renderMode = NativeEmitter.RENDER_DUAL;
+        }
+        if (!Float.isFinite(depthStab)) depthStab = 0.72f;
+        if (depthStab < 0.0f) depthStab = 0.0f;
+        if (depthStab > 0.95f) depthStab = 0.95f;
         if (!Double.isFinite(vrrSyncHz) || vrrSyncHz <= 0.0) {
             vrrSyncHz = 0.0;
         } else {
@@ -129,7 +138,16 @@ public final class StereoConfig {
         return switch (colMode) {
             case NativeEmitter.COL_SHUT_2PX  -> "Col-Shut2px";
             case NativeEmitter.COL_FULL_SHUT -> "Full-Shut";
+            case NativeEmitter.COL_FULL_SBS  -> sbsExact1080 ? "Full-SBS-3840x1080" : "Full-SBS";
             default                          -> "Col-Shut1px";
+        };
+    }
+
+    public String renderModeName() {
+        return switch (renderMode) {
+            case NativeEmitter.RENDER_DIBR_Z    -> "DIBR-Z";
+            case NativeEmitter.RENDER_DIBR_DAV2 -> "DIBR-DAv2";
+            default                             -> "Dual";
         };
     }
 
@@ -166,8 +184,8 @@ public final class StereoConfig {
                         cfg.colMode = NativeEmitter.COL_SHUT_1PX;
                         migrated = true;
                     }
-                    if (cfg.schemaVersion < 13) {
-                        boolean keepSwap = (cfg.schemaVersion == 12);
+                    if (cfg.schemaVersion < 14) {
+                        boolean keepSwap = (cfg.schemaVersion >= 12);
                         cfg.enabled = true;
                         cfg.targetGameFps = 30.0;
                         cfg.seqMode = NativeEmitter.SEQ_ALT;
@@ -181,11 +199,14 @@ public final class StereoConfig {
                         cfg.shutterUs90 = 2000.0;
                         cfg.xtalk90 = 0.00f;
                         cfg.colMode = NativeEmitter.COL_SHUT_1PX;
+                        cfg.renderMode = NativeEmitter.RENDER_DUAL;
+                        cfg.depthStab = 0.72f;
+                        cfg.sbsExact1080 = true;
                         cfg.ipdBlocks = 0.16f;
                         cfg.convergenceBlocks = 2.0f;
                         if (!keepSwap) cfg.swapEyes = true;
                         cfg.hwControls = false;
-                        cfg.schemaVersion = 13;
+                        cfg.schemaVersion = 14;
                         migrated = true;
                     }
                     cfg.clamp();

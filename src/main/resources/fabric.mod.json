@@ -1,9 +1,9 @@
 {
   "schemaVersion": 1,
   "id": "nv3dvision",
-  "version": "4.5.7+mc26.3",
+  "version": "4.6.0+mc26.3",
   "name": "NVIDIA 3D Vision 2 Stereo",
-  "description": "True 3-thread jitter-free VRR-PLL 96.00 Hz switching (48.00 Hz/eye, 48.00 Hz crystal-immune USB sync, zero eye-swap) + 30.00 FPS/eye stereo + Col-Shut1px.",
+  "description": "True 3-thread jitter-free VRR-PLL 96.00 Hz (48.00 Hz/eye, zero eye-swap) + selectable Dual-Pass, Single-Pass GPU Z-Buffer DIBR, optional Depth Anything V2 TRT FP16, temporal depth stabilization, occlusion inpainting & Full-SBS (3840x1080).",
   "authors": ["lasimeri"],
   "license": "MIT",
   "environment": "client",

@@ -73,7 +73,7 @@ public final class Nv3dVisionClient implements ClientModInitializer {
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
                 registerCommands(dispatcher));
 
-        LOG.info("[nv3dvision] Initialized v4.5.7 (VRR-PLL 96.00 Hz switching = 48.00 Hz/eye, 48.00 Hz crystal-immune USB sync + 30.00 FPS/eye game, ph=14250us, sh=2000us, Col-Shut1px xt=0%)");
+        LOG.info("[nv3dvision] Initialized v4.6.0 (VRR-PLL 96.00 Hz = 48.00 Hz/eye + 30.00 FPS/eye | Dual-Pass, DIBR-Z, Depth Anything V2 TRT FP16, Temporal Stab, Inpainting & Full-SBS 3840x1080)");
     }
 
     private static void onClientTick(Minecraft mc) {
@@ -87,9 +87,9 @@ public final class Nv3dVisionClient implements ClientModInitializer {
         }
 
         while (keyCycleColMode.consumeClick()) {
-            cfg.colMode = (cfg.colMode + 1) % 3;
+            cfg.colMode = (cfg.colMode + 1) % 4;
             eng.markConfigDirtyAndSave();
-            toast(mc, "Optical Mode: " + cfg.colModeName());
+            toast(mc, "Output Mode: " + cfg.colModeName());
         }
         while (keyToggle3d.consumeClick()) {
             eng.setEnabled(!cfg.enabled);
@@ -289,18 +289,71 @@ public final class Nv3dVisionClient implements ClientModInitializer {
                                         case "col1px", "1px", "col-shut1px" -> NativeEmitter.COL_SHUT_1PX;
                                         case "col2px", "2px", "col-shut2px" -> NativeEmitter.COL_SHUT_2PX;
                                         case "full", "full-shut"            -> NativeEmitter.COL_FULL_SHUT;
+                                        case "sbs", "full-sbs", "3840x1080" -> NativeEmitter.COL_FULL_SBS;
                                         default                             -> -1;
                                     };
                                     if (cm < 0) {
-                                        ctx.getSource().sendError(Component.literal("[NV3D] Use: col1px | col2px | full"));
+                                        ctx.getSource().sendError(Component.literal("[NV3D] Use: col1px | col2px | full | sbs"));
                                         return 0;
                                     }
                                     StereoEngine eng = StereoEngine.get();
                                     eng.config().colMode = cm;
                                     eng.markConfigDirtyAndSave();
-                                    ctx.getSource().sendFeedback(Component.literal("[NV3D] Optical Mode set to " + eng.config().colModeName()));
+                                    ctx.getSource().sendFeedback(Component.literal("[NV3D] Output Mode set to " + eng.config().colModeName()));
                                     return 1;
                                 })))
+                .then(ClientCommands.literal("render")
+                        .then(ClientCommands.argument("pipeline", StringArgumentType.word())
+                                .executes(ctx -> {
+                                    String p = StringArgumentType.getString(ctx, "pipeline").toLowerCase();
+                                    int rm = switch (p) {
+                                        case "dual", "geo"                   -> NativeEmitter.RENDER_DUAL;
+                                        case "dibr", "dibr-z", "z"           -> NativeEmitter.RENDER_DIBR_Z;
+                                        case "dibr-dav2", "dav2", "ai"       -> NativeEmitter.RENDER_DIBR_DAV2;
+                                        default                              -> -1;
+                                    };
+                                    if (rm < 0) {
+                                        ctx.getSource().sendError(Component.literal("[NV3D] Use: dual | dibr-z | dibr-dav2"));
+                                        return 0;
+                                    }
+                                    StereoEngine eng = StereoEngine.get();
+                                    eng.config().renderMode = rm;
+                                    eng.markConfigDirtyAndSave();
+                                    ctx.getSource().sendFeedback(Component.literal(
+                                            "[NV3D] Stereo Render Pipeline: " + eng.config().renderModeName()
+                                                    + (rm == NativeEmitter.RENDER_DIBR_DAV2
+                                                    ? " (async TensorRT FP16 Depth Anything V2 + temporal stab + occlusion inpaint)"
+                                                    : (rm == NativeEmitter.RENDER_DIBR_Z
+                                                    ? " (single-pass exact D32F GPU Z-buffer + temporal stab + occlusion inpaint)"
+                                                    : " (true dual-pass off-axis geometry)"))));
+                                    return 1;
+                                })))
+                .then(ClientCommands.literal("stab")
+                        .then(ClientCommands.argument("alpha", FloatArgumentType.floatArg(0.0f, 0.95f))
+                                .executes(ctx -> {
+                                    float a = FloatArgumentType.getFloat(ctx, "alpha");
+                                    StereoEngine eng = StereoEngine.get();
+                                    eng.config().depthStab = a;
+                                    eng.markConfigDirtyAndSave();
+                                    ctx.getSource().sendFeedback(Component.literal(
+                                            String.format("[NV3D] Temporal Depth Stabilization alpha = %.2f", a)));
+                                    return 1;
+                                })))
+                .then(ClientCommands.literal("sbs-aspect")
+                        .then(ClientCommands.literal("3840x1080").executes(ctx -> {
+                            StereoEngine eng = StereoEngine.get();
+                            eng.config().sbsExact1080 = true;
+                            eng.markConfigDirtyAndSave();
+                            ctx.getSource().sendFeedback(Component.literal("[NV3D] Full-SBS aspect locked to exact 3840x1080 (16:9+16:9)"));
+                            return 1;
+                        }))
+                        .then(ClientCommands.literal("full").executes(ctx -> {
+                            StereoEngine eng = StereoEngine.get();
+                            eng.config().sbsExact1080 = false;
+                            eng.markConfigDirtyAndSave();
+                            ctx.getSource().sendFeedback(Component.literal("[NV3D] Full-SBS aspect set to full window height"));
+                            return 1;
+                        })))
                 .then(ClientCommands.literal("xtalk")
                         .then(ClientCommands.argument("percent", FloatArgumentType.floatArg(0.0f, 18.0f))
                                 .executes(ctx -> {
@@ -484,11 +537,16 @@ public final class Nv3dVisionClient implements ClientModInitializer {
         StereoConfig cfg = eng.config();
         boolean vrr90 = eng.isVrrLowRateProfile();
         double ehz = eng.statEmitHz();
+        String dibrInfo = cfg.renderMode == NativeEmitter.RENDER_DUAL ? "Dual"
+                : String.format("%s(stab=%.2f%s)", cfg.renderModeName(), cfg.depthStab,
+                cfg.renderMode == NativeEmitter.RENDER_DIBR_DAV2
+                        ? (eng.statDav2Ready() ? String.format(",DAv2=%.1fms", eng.statDav2Ms()) : ",DAv2=fallback-Z")
+                        : "");
         src.sendFeedback(Component.literal(String.format(
-                "[NV3D v4.5.7 VRR-PLL] %s [%s] (%s xt=%.0f%%) | Game %.2f/%.0f FPS | Pres %.2f Hz (max %.1fms) | PLL %.2f Hz | IR %.2f Hz (%.2f/e) [%s%s%s] | USB %.1fus (sent %.0f err %.0f rea %.0f jit %.1fus) | Sep=%.2f%% IPD=%.3f Conv=%.1f Ph=%.0f Sh=%.0f %s 3DX=%s Hand3D=%s",
+                "[NV3D v4.6.0 VRR-PLL] %s [%s] (%s | %s xt=%.0f%%) | Game %.2f/%.0f FPS | Pres %.2f Hz (max %.1fms) | PLL %.2f Hz | IR %.2f Hz (%.2f/e) [%s%s%s] | USB %.1fus (sent %.0f err %.0f rea %.0f jit %.1fus) | Sep=%.2f%% IPD=%.3f Conv=%.1f Ph=%.0f Sh=%.0f %s 3DX=%s Hand3D=%s",
                 cfg.enabled ? (eng.isDecoupledAttached() ? "DECOUPLED" : "FALLBACK") : "OFF",
                 eng.vrrBadge(),
-                cfg.colModeName(), cfg.activeXtalk(vrr90) * 100.0f,
+                cfg.colModeName(), dibrInfo, cfg.activeXtalk(vrr90) * 100.0f,
                 eng.measuredStereoFps(), cfg.targetGameFps,
                 eng.measuredPresentHz(), eng.presMaxDtMs(), eng.statDispPllHz(),
                 ehz, ehz * 0.5, eng.resolvedSeqLabel(),

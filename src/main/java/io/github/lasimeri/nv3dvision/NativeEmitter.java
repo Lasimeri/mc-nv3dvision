@@ -26,6 +26,11 @@ public final class NativeEmitter {
     public static final int COL_SHUT_1PX  = 0;
     public static final int COL_SHUT_2PX  = 1;
     public static final int COL_FULL_SHUT = 2;
+    public static final int COL_FULL_SBS  = 3;
+
+    public static final int RENDER_DUAL      = 0;
+    public static final int RENDER_DIBR_Z    = 1;
+    public static final int RENDER_DIBR_DAV2 = 2;
 
     public static final int VRR_VSYNC    = 0;
     public static final int VRR_LOCKED   = 1;
@@ -118,6 +123,27 @@ public final class NativeEmitter {
         }
     }
 
+    public static void presenterPublishDibr(long handle, int texColor, int texDepth, int w, int h,
+                                            float m00, float m22, float m32, float ipd, float conv,
+                                            boolean swapEyes, boolean calCard, int colMode, float xtalk) {
+        if (loaded && handle != 0L) {
+            nPresenterPublishDibr(handle, texColor, texDepth, w, h, m00, m22, m32, ipd, conv,
+                    swapEyes, calCard, colMode, xtalk);
+        }
+    }
+
+    public static void setDibrOptions(long handle, int renderMode, float stabAlpha, boolean sbs1080, String dav2Dir) {
+        if (loaded && handle != 0L) {
+            nSetDibrOptions(handle, renderMode, stabAlpha, sbs1080, dav2Dir);
+        }
+    }
+
+    public static void dibrStats(long handle, double[] out6) {
+        if (loaded && handle != 0L && out6 != null && out6.length >= 6) {
+            nDibrStats(handle, out6);
+        }
+    }
+
     public static void presenterSetFlags(long handle, boolean swapEyes, boolean calCard,
                                          int colMode, float xtalk) {
         if (loaded && handle != 0L) {
@@ -207,6 +233,13 @@ public final class NativeEmitter {
     private static native void nPresenterPublish(long ptr, int texL, int texR, int w, int h,
                                                  boolean swapEyes, boolean calCard,
                                                  int colMode, float xtalk);
+    private static native void nPresenterPublishDibr(long ptr, int texColor, int texDepth, int w, int h,
+                                                     float m00, float m22, float m32, float ipd, float conv,
+                                                     boolean swapEyes, boolean calCard,
+                                                     int colMode, float xtalk);
+    private static native void nSetDibrOptions(long ptr, int renderMode, float stabAlpha,
+                                               boolean sbs1080, String dav2Dir);
+    private static native void nDibrStats(long ptr, double[] out6);
     private static native void nPresenterSetFlags(long ptr, boolean swapEyes, boolean calCard,
                                                   int colMode, float xtalk);
     private static native void nSetVrr(long ptr, double vrrHz, boolean vrrForce);
