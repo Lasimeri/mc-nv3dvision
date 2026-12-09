@@ -24,29 +24,32 @@ public final class StereoConfig {
     private static final Logger LOG = LoggerFactory.getLogger("nv3dvision");
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
 
-    public int schemaVersion = 7;
+    public int schemaVersion = 8;
     public boolean enabled = true;
     public double targetGameFps = 30.0;
     public int seqMode = NativeEmitter.SEQ_ALT;
-    public double emitOverrideHz = 0.0;              /* 0 = VRR/VSync harmonic, or 30.0..180.0 explicit (incl. 30-60 Hz poll) */
-    public double vrrSyncHz = 90.0;                  /* 90.00 Hz VRR Alt = 45.00 Hz/eye (30-90 Hz) & 45.00 Hz pair sync (30-60 Hz) */
+    public double emitOverrideHz = 0.0;              /* 0 = crystal-locked 120.00 Hz Z (60.00 Hz/eye), or explicit 30..180 */
+    public double pollSyncHz = 60.0;                 /* Decimated USB 0xAA sync polling (30-60 Hz; poll_div=2 @ 120Hz -> 60Hz) */
+    public double vrrSyncHz = 120.0;                 /* Exact 120.00 Hz (60.00 Hz/eye): native VSync on 120Hz, VRR-lock on >120Hz */
     public boolean vrrForce = false;                 /* true = skip windowed quantization fallback */
     public int colMode = NativeEmitter.COL_SHUT_1PX; /* 0=Col-Shut1px, 1=Col-Shut2px, 2=Full-Shut */
 
-    /* Dual optically calibrated G70NC profiles (90 Hz VRR default, zero xtalk pedestal lift) */
-    public double phaseUs90 = 14250.0;               /* nvst-odyssey-g70nc.txt 90 Hz VRR lock */
-    public double shutterUs90 = 2800.0;              /* Smooth duty cycle inside 90 Hz settled window */
-    public float xtalk90 = 0.00f;                    /* Zero gray/white pedestal lift */
+    /* Optically calibrated G70NC profiles (exact 120.00 Hz default, zero black pedestal washout) */
+    public double phaseUs90 = 14250.0;               /* Optional 90 Hz VRR profile */
+    public double shutterUs90 = 2800.0;
+    public float xtalk90 = 0.00f;
 
-    public double phaseUs = 5000.0;                  /* Fallback 120 Hz VSync lock */
-    public double shutterUs = 1600.0;
+    public double phaseUs = 5000.0;                  /* Verified 120.00 Hz (60.00 Hz/eye) G70NC Col-Shut1px lock */
+    public double shutterUs = 1200.0;                /* Clean settled VA window @ 120 Hz (zero flash) */
     public float xtalk = 0.00f;                      /* Zero gray/white pedestal lift */
 
-    /* NVIDIA 3D Vision Developer Guide camera & depth comfort settings */
+    /* NVIDIA 3D Vision Developer Guide camera & per-eye depth sync settings */
     public float ipdBlocks = 0.16f;                  /* ~3.2% screen-width infinity parallax @ FOV 70 */
     public float convergenceBlocks = 2.0f;           /* Zero-parallax screen plane ([1.0..200.0] budget) */
-    public boolean handStereo = true;                /* NVISION08 volumetric first-person hand depth */
+    public boolean handStereo = true;                /* NVISION08 volumetric first-person hand depth (vanilla + Iris) */
     public boolean swapEyes = true;                  /* Default swapped eyes (R/L) */
+    public boolean depthSync = true;                 /* Atomic per-eye hardware depth buffer capture + Iris temporal isolation */
+    public boolean depthView = false;                /* Visual per-eye hardware depth-buffer inspection (/stereo3d depth) */
     public boolean crosshair3d = true;               /* BPG-05394 Laser-Sight 3D depth crosshair */
     public boolean hwControls = true;                /* Poll physical pyramid button & rear depth wheel */
     public boolean hudOverlay = true;
@@ -95,6 +98,12 @@ public final class StereoConfig {
         } else {
             if (emitOverrideHz < 30.0) emitOverrideHz = 30.0;
             if (emitOverrideHz > 180.0) emitOverrideHz = 180.0;
+        }
+        if (!Double.isFinite(pollSyncHz) || pollSyncHz <= 0.0) {
+            pollSyncHz = 0.0;
+        } else {
+            if (pollSyncHz < 30.0) pollSyncHz = 30.0;
+            if (pollSyncHz > 180.0) pollSyncHz = 180.0;
         }
         if (!Double.isFinite(phaseUs)) phaseUs = 5000.0;
         if (phaseUs < 0.0) phaseUs = 0.0;
@@ -166,19 +175,23 @@ public final class StereoConfig {
                         cfg.colMode = NativeEmitter.COL_SHUT_1PX;
                         migrated = true;
                     }
-                    if (cfg.schemaVersion < 7) {
+                    if (cfg.schemaVersion < 8) {
                         cfg.seqMode = NativeEmitter.SEQ_ALT;
-                        cfg.vrrSyncHz = 90.0;
+                        cfg.vrrSyncHz = 120.0;
                         cfg.vrrForce = false;
                         cfg.emitOverrideHz = 0.0;
+                        cfg.pollSyncHz = 60.0;
+                        cfg.phaseUs = 5000.0;
+                        cfg.shutterUs = 1200.0;
+                        cfg.xtalk = 0.00f;
                         cfg.phaseUs90 = 14250.0;
                         cfg.shutterUs90 = 2800.0;
                         cfg.xtalk90 = 0.00f;
-                        cfg.xtalk = 0.00f;
-                        cfg.shutterUs = 1600.0;
                         cfg.colMode = NativeEmitter.COL_SHUT_1PX;
                         cfg.swapEyes = true;
-                        cfg.schemaVersion = 7;
+                        cfg.depthSync = true;
+                        cfg.depthView = false;
+                        cfg.schemaVersion = 8;
                         migrated = true;
                     }
                     cfg.clamp();

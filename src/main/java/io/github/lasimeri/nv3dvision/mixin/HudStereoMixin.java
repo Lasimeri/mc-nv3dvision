@@ -74,21 +74,22 @@ public abstract class HudStereoMixin {
         }
 
         String line1 = String.format(
-                "NV3D v4.5 | %s xt=%.0f%% | Game %.1f/%.0f FPS | Pres %.1f Hz (max %.1fms) | IR %.1f Hz (%.1f/e) [%s]%s",
+                "NV3D v5.0 | %s xt=%.0f%% | Game %.1f/%.0f FPS | Pres %.1f Hz (max %.1fms) | IR %.1f Hz (%.1f/e) Poll %.0fHz(d%d) [%s]%s",
                 cfg.colModeName(), cfg.activeXtalk(vrr90) * 100.0f,
                 eng.measuredStereoFps(), cfg.targetGameFps,
                 eng.measuredPresentHz(), eng.presMaxDtMs(),
-                emitHz, emitHz * 0.5, eng.resolvedSeqLabel(), flags
+                emitHz, emitHz * 0.5, eng.statUsbPollHz(), eng.statPollDiv(), eng.resolvedSeqLabel(), flags
         );
         String line2 = String.format(
-                "PLL %.2fHz jit %.1fus usb %.0fus err %.0f rea %.0f glErr %.0f | Sep %.1f%% IPD %.2f Conv %.1f | Ph %.0f Sh %.0f | %s%s%s%s",
+                "PLL %.2fHz jit %.1fus usb %.0fus err %.0f rea %.0f glErr %.0f | Sep %.1f%% IPD %.2f Conv %.1f | Ph %.0f Sh %.0f | %s%s%s%s%s",
                 eng.statDispPllHz(), eng.statJitterUs(), eng.statUsbUs(), eng.statErrs(), eng.statReacquires(), eng.presGlErrs(),
                 eng.effectiveInfParallaxPct(), cfg.ipdBlocks, cfg.convergenceBlocks,
                 cfg.activePhaseUs(vrr90), eng.statEffShutterUs() > 1.0 ? eng.statEffShutterUs() : cfg.activeShutterUs(vrr90),
                 cfg.swapEyes ? "R/L" : "L/R",
+                eng.hasDepthSync() ? " DSYNC" : "",
                 cfg.crosshair3d ? " 3DX" : "",
                 cfg.handStereo ? " H3D" : "",
-                cfg.calCard ? " [CAL-CARD]" : ""
+                cfg.depthView ? " [DEPTH-VIEW]" : (cfg.calCard ? " [CAL-CARD]" : "")
         );
 
         int w = Math.max(mc.font.width(line1), mc.font.width(line2)) + 8;

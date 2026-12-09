@@ -1,5 +1,14 @@
-/* nv3d_mc.c (v4.5.0): True 3-Thread Decoupled Native Linux VRR-Wired EGL + Col-Shut1px GLSL 330 Core
- * + libusb-1.0 + JNI Driver for Minecraft 26.3 NVIDIA 3D Vision 2 (P854 0955:7003->0955:0007 + P1431).
+/* nv3d_mc.c (v5.0.0): True 3-Thread Decoupled Native Linux 120.00 Hz (60.00 Hz/eye) EGL + Col-Shut1px
+ * + Per-Eye Depth-Synced GLSL 330 Core + Decimated 30-60 Hz FX2LP USB IR Driver for Minecraft 26.3.
+ *
+ * FX2LP 266.21 silicon proof (nvstusb.fw):
+ *   - 0x04E1..0x0570 gates Timer-2 RCAP2L/H period adaptation strictly to |interval - Z| < |Z|/32 (3.125%),
+ *     so decimated 0xAA sync polling (poll_div >= 2, 30-60 Hz on 120-180 Hz switching) leaves RCAP2L/H
+ *     untouched at exact crystal-trimmed Z.
+ *   - 0x03A8..0x03AE autonomously flips eye bit 0xB2 and fires Timer-0 IR tokens on every free-running
+ *     boundary while 0x0591..0x0676 executes the +/- 5.33 us phase-lock nudge and resets the 40-period
+ *     (333 ms) LED/watchdog counter (0x54..0x55) on every 0xAA packet.
+ *
  *
  * Thread 1 (Minecraft Render thread, 30.00 FPS, surfaceless EGL_NO_SURFACE):
  *   Renders Left & Right eyes offscreen into triple-buffered RenderPearl GL textures and calls
@@ -104,6 +113,12 @@ typedef void   (*pfn_glBindSampler)(GLuint, GLuint);
 #endif
 #ifndef GL_TEXTURE1
 #define GL_TEXTURE1                   0x84C1
+#endif
+#ifndef GL_TEXTURE2
+#define GL_TEXTURE2                   0x84C2
+#endif
+#ifndef GL_TEXTURE3
+#define GL_TEXTURE3                   0x84C3
 #endif
 #ifndef GL_CLAMP_TO_EDGE
 #define GL_CLAMP_TO_EDGE              0x812F
@@ -213,17 +228,21 @@ static const char *STEREO_VS_SRC =
 	"    gl_Position = vec4(p, 0.0, 1.0);\n"
 	"}\n";
 
-/* Core 3.3 Col-Shut1px / Col-Shut2px / Full-Shut + Linear-Light Crosstalk Cancellation Fragment Shader */
+/* Core 3.3 Col-Shut1px / Col-Shut2px / Full-Shut + Per-Eye Depth-Synced Crosstalk & Depth View Shader */
 static const char *STEREO_FS_SRC =
 	"#version 330 core\n"
 	"in vec2 v_uv;\n"
 	"out vec4 fragColor;\n"
 	"uniform sampler2D u_tex_self;\n"
 	"uniform sampler2D u_tex_other;\n"
+	"uniform sampler2D u_depth_self;\n"
+	"uniform sampler2D u_depth_other;\n"
 	"uniform int u_seq_eye;\n"
 	"uniform int u_disp_eye;\n"
 	"uniform int u_col_mode;\n"
 	"uniform int u_cal_card;\n"
+	"uniform int u_has_depth;\n"
+	"uniform int u_depth_view;\n"
 	"uniform float u_xtalk;\n"
 	"\n"
 	"vec3 srgb_to_lin(vec3 c) {\n"
@@ -288,9 +307,27 @@ static const char *STEREO_FS_SRC =
 	"        fragColor = vec4(col, 1.0);\n"
 	"        return;\n"
 	"    }\n"
+	"    if (u_depth_view != 0 && u_has_depth != 0) {\n"
+	"        float dSelf  = textureLod(u_depth_self,  v_uv, 0.0).r;\n"
+	"        float dOther = textureLod(u_depth_other, v_uv, 0.0).r;\n"
+	"        /* Reversed-Z (near=1.0, far=0.0) logarithmic depth visualization + eye-parity tint */\n"
+	"        float v = clamp(pow(clamp(dSelf, 0.0, 1.0), 0.35), 0.0, 1.0);\n"
+	"        float diff = clamp(abs(dSelf - dOther) * 16.0, 0.0, 1.0);\n"
+	"        vec3 tint = (u_disp_eye == 0) ? vec3(0.85, 1.0, 0.90) : vec3(0.90, 0.92, 1.0);\n"
+	"        fragColor = vec4(v * tint + vec3(diff * 0.25, 0.0, 0.0), 1.0);\n"
+	"        return;\n"
+	"    }\n"
 	"    vec3 cSelf  = textureLod(u_tex_self,  v_uv, 0.0).rgb;\n"
 	"    vec3 cOther = textureLod(u_tex_other, v_uv, 0.0).rgb;\n"
-	"    fragColor = vec4(cancel_xtalk(cSelf, cOther, u_xtalk), 1.0);\n"
+	"    float effXt = u_xtalk;\n"
+	"    if (effXt > 1e-4 && u_has_depth != 0) {\n"
+	"        float dSelf  = textureLod(u_depth_self,  v_uv, 0.0).r;\n"
+	"        float dOther = textureLod(u_depth_other, v_uv, 0.0).r;\n"
+	"        /* Depth-synced modulation: boost cancel at high-disparity depth edges, calm flat sky */\n"
+	"        float edge = clamp(abs(dSelf - dOther) * 12.0, 0.0, 1.0);\n"
+	"        effXt = clamp(effXt * (0.65 + 0.55 * edge), 0.0, 0.18);\n"
+	"    }\n"
+	"    fragColor = vec4(cancel_xtalk(cSelf, cOther, effXt), 1.0);\n"
 	"}\n";
 
 typedef struct {
@@ -300,10 +337,14 @@ typedef struct {
 	GLuint samp_linear;
 	GLint loc_tex_self;
 	GLint loc_tex_other;
+	GLint loc_depth_self;
+	GLint loc_depth_other;
 	GLint loc_seq_eye;
 	GLint loc_disp_eye;
 	GLint loc_col_mode;
 	GLint loc_cal_card;
+	GLint loc_has_depth;
+	GLint loc_depth_view;
 	GLint loc_xtalk;
 } stereo_gl_pipe;
 
@@ -354,14 +395,18 @@ static int stereo_gl_pipe_init(stereo_gl_pipe *gp)
 		return 0;
 	}
 
-	gp->prog          = prog;
-	gp->loc_tex_self  = p_glGetUniformLocation(prog, "u_tex_self");
-	gp->loc_tex_other = p_glGetUniformLocation(prog, "u_tex_other");
-	gp->loc_seq_eye   = p_glGetUniformLocation(prog, "u_seq_eye");
-	gp->loc_disp_eye  = p_glGetUniformLocation(prog, "u_disp_eye");
-	gp->loc_col_mode  = p_glGetUniformLocation(prog, "u_col_mode");
-	gp->loc_cal_card  = p_glGetUniformLocation(prog, "u_cal_card");
-	gp->loc_xtalk     = p_glGetUniformLocation(prog, "u_xtalk");
+	gp->prog            = prog;
+	gp->loc_tex_self    = p_glGetUniformLocation(prog, "u_tex_self");
+	gp->loc_tex_other   = p_glGetUniformLocation(prog, "u_tex_other");
+	gp->loc_depth_self  = p_glGetUniformLocation(prog, "u_depth_self");
+	gp->loc_depth_other = p_glGetUniformLocation(prog, "u_depth_other");
+	gp->loc_seq_eye     = p_glGetUniformLocation(prog, "u_seq_eye");
+	gp->loc_disp_eye    = p_glGetUniformLocation(prog, "u_disp_eye");
+	gp->loc_col_mode    = p_glGetUniformLocation(prog, "u_col_mode");
+	gp->loc_cal_card    = p_glGetUniformLocation(prog, "u_cal_card");
+	gp->loc_has_depth   = p_glGetUniformLocation(prog, "u_has_depth");
+	gp->loc_depth_view  = p_glGetUniformLocation(prog, "u_depth_view");
+	gp->loc_xtalk       = p_glGetUniformLocation(prog, "u_xtalk");
 
 	p_glGenVertexArrays(1, &gp->vao);
 	p_glGenSamplers(1, &gp->samp_nearest);
@@ -380,6 +425,8 @@ static int stereo_gl_pipe_init(stereo_gl_pipe *gp)
 	p_glUseProgram(prog);
 	p_glUniform1i(gp->loc_tex_self, 0);
 	p_glUniform1i(gp->loc_tex_other, 1);
+	p_glUniform1i(gp->loc_depth_self, 2);
+	p_glUniform1i(gp->loc_depth_other, 3);
 	p_glUseProgram(0);
 	return 1;
 }
@@ -395,15 +442,19 @@ static void stereo_gl_pipe_destroy(stereo_gl_pipe *gp)
 
 static void stereo_gl_pipe_draw(const stereo_gl_pipe *gp,
                                 GLuint tex_self, GLuint tex_other,
+                                GLuint depth_self, GLuint depth_other,
                                 int nearest, int seq_eye, int disp_eye,
-                                int col_mode, int cal_card, float xtalk)
+                                int col_mode, int cal_card, int depth_view, float xtalk)
 {
+	int has_depth = (depth_self != 0u && depth_other != 0u) ? 1 : 0;
 	p_glUseProgram(gp->prog);
 	p_glBindVertexArray(gp->vao);
 	p_glUniform1i(gp->loc_seq_eye, seq_eye & 1);
 	p_glUniform1i(gp->loc_disp_eye, disp_eye & 1);
 	p_glUniform1i(gp->loc_col_mode, col_mode);
 	p_glUniform1i(gp->loc_cal_card, cal_card ? 1 : 0);
+	p_glUniform1i(gp->loc_has_depth, has_depth);
+	p_glUniform1i(gp->loc_depth_view, depth_view ? 1 : 0);
 	p_glUniform1f(gp->loc_xtalk, xtalk);
 
 	GLuint samp = nearest ? gp->samp_nearest : gp->samp_linear;
@@ -413,6 +464,12 @@ static void stereo_gl_pipe_draw(const stereo_gl_pipe *gp,
 	p_glActiveTexture(GL_TEXTURE1);
 	glBindTexture(GL_TEXTURE_2D, cal_card ? 0u : tex_other);
 	p_glBindSampler(1, samp);
+	p_glActiveTexture(GL_TEXTURE2);
+	glBindTexture(GL_TEXTURE_2D, (cal_card || !has_depth) ? 0u : depth_self);
+	p_glBindSampler(2, gp->samp_nearest);
+	p_glActiveTexture(GL_TEXTURE3);
+	glBindTexture(GL_TEXTURE_2D, (cal_card || !has_depth) ? 0u : depth_other);
+	p_glBindSampler(3, gp->samp_nearest);
 
 	glDrawArrays(GL_TRIANGLES, 0, 3);
 }
@@ -499,6 +556,7 @@ typedef struct nv3d_ctx {
 	int req_seq;
 	double req_disp_hz;
 	double req_emit_override_hz;
+	double req_poll_hz;    /* 0 = 1:1 un-decimated, 30..60 = decimated USB 0xAA sync poll (poll_div >= 2) */
 	double req_phase_us;
 	double req_shutter_us;
 
@@ -507,6 +565,8 @@ typedef struct nv3d_ctx {
 	int hw_enabled;
 	int hw_seq;
 	double hw_emit_hz;
+	int hw_poll_div;
+	double hw_usb_poll_hz;
 	double eff_shutter_us;
 	double boundary_us;
 	int parity_flip;
@@ -567,19 +627,22 @@ typedef struct nv3d_ctx {
 	int vrr_reprobe_req;   /* Triggered on F11 fullscreen toggle, resize, or target change */
 	int is_fullscreen;
 
-	/* Published triple-buffered stereo pair (written by Render thread, latched by Present thread) */
+	/* Published triple-buffered stereo color+depth pair (written by Render thread, latched by Present thread) */
 	GLuint pub_tex[2];
+	GLuint pub_depth[2];
 	int pub_w, pub_h;
 	GLsync pub_fence;
 	uint64_t pub_gen;
 
 	/* Ready pair (fence signaled, awaiting Eye-0 boundary latch) */
 	GLuint ready_tex[2];
+	GLuint ready_depth[2];
 	int ready_w, ready_h;
 	int ready_valid;
 
-	/* Active front pair currently presented at VRR / panel Hz */
+	/* Active front pair currently presented at 120.00 Hz (60.00 Hz/eye) */
 	GLuint front_tex[2];
+	GLuint front_depth[2];
 	int front_w, front_h;
 	int front_valid;
 
@@ -587,6 +650,7 @@ typedef struct nv3d_ctx {
 	int pres_swap_eyes;
 	int pres_cal_card;
 	int pres_col_mode;
+	int pres_depth_view;
 	float pres_xtalk;
 
 	/* Decoupled presenter telemetry */
@@ -861,6 +925,7 @@ static void *nv3d_pacer(void *arg)
 	int64_t prev_sent_k = -1;
 	int pacing = 0;
 	int prev_seq = -1;
+	int prev_poll_div = -1;
 	double prev_ov = -1.0;
 	double last_hw_poll_us = 0.0;
 
@@ -899,6 +964,7 @@ static void *nv3d_pacer(void *arg)
 
 		double disp_hz = nv->req_disp_hz;
 		double ov_hz = nv->req_emit_override_hz;
+		double poll_hz = nv->req_poll_hz;
 		double ph = nv->req_phase_us;
 		double sh = nv->req_shutter_us;
 
@@ -928,12 +994,25 @@ static void *nv3d_pacer(void *arg)
 		if (eff_emit_hz < 30.0) eff_emit_hz = 30.0;
 		if (eff_emit_hz > 240.0) eff_emit_hz = 240.0;
 
+		/* Decimated USB 0xAA sync polling (FX2LP 0x04E1..0x0570 |interval-Z| < |Z|/32 gate):
+		 * poll_div >= 2 keeps RCAP2L/H untouched at crystal-trimmed Z (e.g. 120 Hz -> 60 Hz/eye)
+		 * while 0x03A8..0x03AE flips 0xB2 autonomously and 0x0591..0x0676 nudges +/-5.33 us
+		 * and resets the 40-period (333 ms) watchdog 0x54..0x55 on every 0xAA packet. */
+		int poll_div = 1;
+		if (poll_hz >= 25.0 && poll_hz < eff_emit_hz - 0.5) {
+			int d = (int)llround(eff_emit_hz / poll_hz);
+			if (d < 2) d = 2;
+			if (d > 20) d = 20;
+			poll_div = d;
+		}
+		double usb_poll_hz = eff_emit_hz / (double)poll_div;
+
 		double ratio = pll_disp_hz / eff_emit_hz;
 		double r_int = round(ratio);
 		int is_harmonic = (!use_override) || (r_int >= 1.0 && fabs(ratio - r_int) < 0.008);
 		int in_spec = (eff_emit_hz >= NV_P1431_MIN_HZ);
 
-		int mode_changed = (seq != prev_seq) || (fabs(ov_hz - prev_ov) > 0.05);
+		int mode_changed = (seq != prev_seq) || (poll_div != prev_poll_div) || (fabs(ov_hz - prev_ov) > 0.05);
 		int z_trim = !use_override && nv->hw_initialized && (nv->crystal_n >= 90u) &&
 		             (fabs(crys_emit_hz - nv->hw_emit_hz) > 0.015) &&
 		             ((t_now - nv->last_z_trim_us) > 8e6);
@@ -944,6 +1023,8 @@ static void *nv3d_pacer(void *arg)
 		if (need_cfg) { nv->cfg_dirty = 0; nv->reacquire_req = 0; }
 		nv->harmonic_lock = is_harmonic;
 		nv->p1431_in_spec = in_spec;
+		nv->hw_poll_div = poll_div;
+		nv->hw_usb_poll_hz = usb_poll_hz;
 		pthread_mutex_unlock(&nv->mtx);
 
 		if (need_cfg) {
@@ -960,6 +1041,7 @@ static void *nv3d_pacer(void *arg)
 				}
 				pthread_mutex_unlock(&nv->mtx);
 				prev_seq = seq;
+				prev_poll_div = poll_div;
 				prev_ov = ov_hz;
 				if (mode_changed) { pacing = 0; prev_sent_k = -1; }
 			} else {
@@ -975,24 +1057,25 @@ static void *nv3d_pacer(void *arg)
 		double deadline;
 		int logical_right;
 		int64_t div = (int64_t)sd->div;
+		int64_t step_k = div * (int64_t)poll_div;
 		if (!use_override) {
 			t_now = now_us();
 			int64_t toff = (int64_t)sd->trig_off;
-			if (!pacing || ((next_k - toff) % div) != 0) {
+			if (!pacing || ((next_k - toff) % step_k) != 0) {
 				int64_t cur_k = k_ref + (int64_t)floor((t_now - t_ref) / disp_p);
-				next_k = (floor_div_i64(cur_k - toff, div) + 1) * div + toff;
+				next_k = (floor_div_i64(cur_k - toff, step_k) + 1) * step_k + toff;
 				pacing = 1;
 			}
 			deadline = t_ref + (double)(next_k - k_ref) * disp_p;
-			if (deadline < t_now - 1.5 * disp_p || deadline > t_now + 3.0 * (double)div * disp_p) {
+			if (deadline < t_now - 1.5 * disp_p || deadline > t_now + 3.0 * (double)step_k * disp_p) {
 				int64_t cur_k = k_ref + (int64_t)floor((t_now - t_ref) / disp_p);
-				next_k = (floor_div_i64(cur_k - toff, div) + 1) * div + toff;
+				next_k = (floor_div_i64(cur_k - toff, step_k) + 1) * step_k + toff;
 				deadline = t_ref + (double)(next_k - k_ref) * disp_p;
 			}
 			unsigned slot = (unsigned)next_k & (unsigned)(sd->cycle - 1u);
 			logical_right = (int)((sd->eye_mask >> slot) & 1u);
 		} else {
-			double ep = 1e6 / eff_emit_hz;
+			double ep = (1e6 / eff_emit_hz) * (double)poll_div;
 			t_now = now_us();
 			pthread_mutex_lock(&nv->mtx);
 			if (!pacing) {
@@ -1008,7 +1091,7 @@ static void *nv3d_pacer(void *arg)
 			deadline = nv->ov_t0_us + (double)ok * ep;
 			nv->ov_k = ok + 1;
 			pthread_mutex_unlock(&nv->mtx);
-			logical_right = (int)(ok & 1LL);
+			logical_right = (int)((ok * (int64_t)poll_div) & 1LL);
 		}
 
 		t_now = now_us();
@@ -1032,11 +1115,11 @@ static void *nv3d_pacer(void *arg)
 			pthread_mutex_lock(&nv->mtx);
 			nv->reacquire_req = 1;
 			pthread_mutex_unlock(&nv->mtx);
-			if (!use_override) next_k += div;
+			if (!use_override) next_k += step_k;
 			continue;
 		}
 		if (!use_override) {
-			if (prev_sent_k >= 0 && next_k != prev_sent_k + div) {
+			if (prev_sent_k >= 0 && next_k != prev_sent_k + step_k) {
 				pthread_mutex_lock(&nv->mtx);
 				nv->reacquire_req = 1;
 				pthread_mutex_unlock(&nv->mtx);
@@ -1069,7 +1152,7 @@ static void *nv3d_pacer(void *arg)
 			nv->reacquire_req = 1;
 		}
 		pthread_mutex_unlock(&nv->mtx);
-		if (!use_override) next_k += div;
+		if (!use_override) next_k += step_k;
 	}
 
 	if (nv->hw_enabled) {
@@ -1123,6 +1206,7 @@ static void *nv3d_present_thread(void *arg)
 
 	uint64_t seen_gen = 0;
 	GLuint pend_tex[2] = {0, 0};
+	GLuint pend_depth[2] = {0, 0};
 	int pend_w = 0, pend_h = 0;
 	GLsync pend_fence = NULL;
 	int have_pend = 0;
@@ -1152,6 +1236,8 @@ static void *nv3d_present_thread(void *arg)
 			}
 			pend_tex[0] = nv->pub_tex[0];
 			pend_tex[1] = nv->pub_tex[1];
+			pend_depth[0] = nv->pub_depth[0];
+			pend_depth[1] = nv->pub_depth[1];
 			pend_w = nv->pub_w;
 			pend_h = nv->pub_h;
 			pend_fence = nv->pub_fence;
@@ -1162,6 +1248,7 @@ static void *nv3d_present_thread(void *arg)
 		int swap_eyes     = nv->pres_swap_eyes;
 		int cal_card      = nv->pres_cal_card;
 		int col_mode      = nv->pres_col_mode;
+		int depth_view    = nv->pres_depth_view;
 		float xtalk       = nv->pres_xtalk;
 		double vrr_hz     = nv->req_vrr_hz;
 		int vrr_force     = nv->req_vrr_force;
@@ -1213,6 +1300,8 @@ static void *nv3d_present_thread(void *arg)
 			if (done) {
 				nv->ready_tex[0] = pend_tex[0];
 				nv->ready_tex[1] = pend_tex[1];
+				nv->ready_depth[0] = pend_depth[0];
+				nv->ready_depth[1] = pend_depth[1];
 				nv->ready_w = pend_w;
 				nv->ready_h = pend_h;
 				nv->ready_valid = 1;
@@ -1225,10 +1314,12 @@ static void *nv3d_present_thread(void *arg)
 		int is_black = (int)((packed >> 1) & 1LL);
 		int64_t slot_k = packed >> 2;
 
-		/* Atomic stereo-pair latch ONLY on Left-eye non-black boundary -> zero mid-cycle tear */
+		/* Atomic stereo-pair color+depth latch ONLY on Left-eye non-black boundary -> zero mid-cycle tear */
 		if (nv->ready_valid && (!nv->front_valid || (eye == 0 && !is_black))) {
 			nv->front_tex[0] = nv->ready_tex[0];
 			nv->front_tex[1] = nv->ready_tex[1];
+			nv->front_depth[0] = nv->ready_depth[0];
+			nv->front_depth[1] = nv->ready_depth[1];
 			nv->front_w = nv->ready_w;
 			nv->front_h = nv->ready_h;
 			nv->front_valid = 1;
@@ -1240,12 +1331,14 @@ static void *nv3d_present_thread(void *arg)
 
 		int disp_eye = swap_eyes ? (eye ^ 1) : eye;
 		if (!is_black && cal_card) {
-			stereo_gl_pipe_draw(&pipe, 0u, 0u, 1, eye, disp_eye, col_mode, 1, 0.0f);
+			stereo_gl_pipe_draw(&pipe, 0u, 0u, 0u, 0u, 1, eye, disp_eye, col_mode, 1, 0, 0.0f);
 		} else if (!is_black && nv->front_valid && nv->front_tex[0] && nv->front_tex[1]) {
 			GLuint t_self  = nv->front_tex[disp_eye];
 			GLuint t_other = nv->front_tex[disp_eye ^ 1];
+			GLuint d_self  = nv->front_depth[disp_eye];
+			GLuint d_other = nv->front_depth[disp_eye ^ 1];
 			int nearest = (nv->front_w == win_w && nv->front_h == win_h);
-			stereo_gl_pipe_draw(&pipe, t_self, t_other, nearest, eye, disp_eye, col_mode, 0, xtalk);
+			stereo_gl_pipe_draw(&pipe, t_self, t_other, d_self, d_other, nearest, eye, disp_eye, col_mode, 0, depth_view, xtalk);
 		} else {
 			glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
 			glClear(GL_COLOR_BUFFER_BIT);
@@ -1338,22 +1431,26 @@ nv3d_ctx *nv3d_open(const char *fw_path)
 	pthread_cond_init(&nv->cv, NULL);
 	pthread_mutex_init(&nv->pres_mtx, NULL);
 	nv->req_seq = NV3D_SEQ_ALT;
-	nv->req_disp_hz = 90.0;
+	nv->req_disp_hz = 120.0;
 	nv->req_emit_override_hz = 0.0;
-	nv->req_phase_us = 14250.0;
-	nv->req_shutter_us = 2800.0;
-	nv->disp_period_us = 1e6 / 90.0;
+	nv->req_poll_hz = 60.0;
+	nv->req_phase_us = 5000.0;
+	nv->req_shutter_us = 1200.0;
+	nv->disp_period_us = 1e6 / 120.0;
 	nv->track_nom_period_us = nv->disp_period_us;
 	nv->crystal_period_us = nv->disp_period_us;
 	nv->last_drawn_k = -1;
 	nv->harmonic_lock = 1;
 	nv->p1431_in_spec = 1;
+	nv->hw_poll_div = 2;
+	nv->hw_usb_poll_hz = 60.0;
 	nv->pres_swap_eyes = 1;
 	nv->pres_col_mode = NV3D_COL_1PX;
+	nv->pres_depth_view = 0;
 	nv->pres_xtalk = 0.0f;
-	nv->req_vrr_hz = 90.0;
+	nv->req_vrr_hz = 0.0;
 	nv->req_vrr_force = 0;
-	nv->vrr_state = NV3D_VRR_PROBING;
+	nv->vrr_state = NV3D_VRR_VSYNC;
 
 	libusb_context *ctx = NULL;
 	libusb_device_handle *h = NULL;
@@ -1453,8 +1550,50 @@ int nv3d_test_render_verify(uint32_t tex_l, uint32_t tex_r, int w, int h,
 	int disp_eye = swap_eyes ? ((seq_eye & 1) ^ 1) : (seq_eye & 1);
 	GLuint t_self  = (disp_eye == 0) ? tex_l : tex_r;
 	GLuint t_other = (disp_eye == 0) ? tex_r : tex_l;
-	stereo_gl_pipe_draw(&pipe, t_self, t_other, 1, seq_eye & 1, disp_eye,
-	                    clamp_col_mode(col_mode), cal_card ? 1 : 0, clamp_xtalk(xtalk));
+	stereo_gl_pipe_draw(&pipe, t_self, t_other, 0u, 0u, 1, seq_eye & 1, disp_eye,
+	                    clamp_col_mode(col_mode), cal_card ? 1 : 0, 0, clamp_xtalk(xtalk));
+	glPixelStorei(GL_PACK_ALIGNMENT, 1);
+	glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, out_rgba);
+	GLenum err = glGetError();
+
+	p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	p_glDeleteFramebuffers(1, &fbo);
+	glDeleteTextures(1, &dst_tex);
+	stereo_gl_pipe_destroy(&pipe);
+	return (err == GL_NO_ERROR) ? 0 : -4;
+}
+
+int nv3d_test_depth_verify(uint32_t tex_l, uint32_t tex_r, uint32_t depth_l, uint32_t depth_r,
+                           int w, int h, int col_mode, int seq_eye, int swap_eyes,
+                           int depth_view, float xtalk, uint8_t *out_rgba)
+{
+	if (!out_rgba || w <= 0 || h <= 0) return -1;
+	if (!load_gl_procs()) return -2;
+
+	stereo_gl_pipe pipe;
+	if (!stereo_gl_pipe_init(&pipe)) return -3;
+
+	GLuint fbo = 0, dst_tex = 0;
+	p_glGenFramebuffers(1, &fbo);
+	glGenTextures(1, &dst_tex);
+	glBindTexture(GL_TEXTURE_2D, dst_tex);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+
+	p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+	p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dst_tex, 0);
+	glViewport(0, 0, w, h);
+	glDisable(GL_DEPTH_TEST);
+	glDisable(GL_BLEND);
+	glDisable(GL_SCISSOR_TEST);
+	glDisable(GL_CULL_FACE);
+
+	int disp_eye = swap_eyes ? ((seq_eye & 1) ^ 1) : (seq_eye & 1);
+	GLuint t_self  = (disp_eye == 0) ? tex_l : tex_r;
+	GLuint t_other = (disp_eye == 0) ? tex_r : tex_l;
+	GLuint d_self  = (disp_eye == 0) ? depth_l : depth_r;
+	GLuint d_other = (disp_eye == 0) ? depth_r : depth_l;
+	stereo_gl_pipe_draw(&pipe, t_self, t_other, d_self, d_other, 1, seq_eye & 1, disp_eye,
+	                    clamp_col_mode(col_mode), 0, depth_view ? 1 : 0, clamp_xtalk(xtalk));
 	glPixelStorei(GL_PACK_ALIGNMENT, 1);
 	glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, out_rgba);
 	GLenum err = glGetError();
@@ -1643,8 +1782,9 @@ int nv3d_presenter_attach(nv3d_ctx *nv)
 	return 0;
 }
 
-void nv3d_presenter_publish(nv3d_ctx *nv, uint32_t tex_l, uint32_t tex_r, int w, int h,
-                            int swap_eyes, int cal_card, int col_mode, float xtalk)
+void nv3d_presenter_publish(nv3d_ctx *nv, uint32_t tex_l, uint32_t tex_r,
+                            uint32_t depth_l, uint32_t depth_r, int w, int h,
+                            int swap_eyes, int cal_card, int col_mode, int depth_view, float xtalk)
 {
 	if (!nv || !nv->pres_attached) return;
 	GLsync fence = p_glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
@@ -1656,25 +1796,30 @@ void nv3d_presenter_publish(nv3d_ctx *nv, uint32_t tex_l, uint32_t tex_r, int w,
 	}
 	nv->pub_tex[0] = tex_l;
 	nv->pub_tex[1] = tex_r;
+	nv->pub_depth[0] = depth_l;
+	nv->pub_depth[1] = depth_r;
 	nv->pub_w = w;
 	nv->pub_h = h;
 	nv->pub_fence = fence;
 	nv->pub_gen++;
-	nv->pres_swap_eyes = swap_eyes ? 1 : 0;
-	nv->pres_cal_card  = cal_card ? 1 : 0;
-	nv->pres_col_mode  = clamp_col_mode(col_mode);
-	nv->pres_xtalk     = clamp_xtalk(xtalk);
+	nv->pres_swap_eyes  = swap_eyes ? 1 : 0;
+	nv->pres_cal_card   = cal_card ? 1 : 0;
+	nv->pres_col_mode   = clamp_col_mode(col_mode);
+	nv->pres_depth_view = depth_view ? 1 : 0;
+	nv->pres_xtalk      = clamp_xtalk(xtalk);
 	pthread_mutex_unlock(&nv->pres_mtx);
 }
 
-void nv3d_presenter_set_flags(nv3d_ctx *nv, int swap_eyes, int cal_card, int col_mode, float xtalk)
+void nv3d_presenter_set_flags(nv3d_ctx *nv, int swap_eyes, int cal_card, int col_mode,
+                              int depth_view, float xtalk)
 {
 	if (!nv) return;
 	pthread_mutex_lock(&nv->pres_mtx);
-	nv->pres_swap_eyes = swap_eyes ? 1 : 0;
-	nv->pres_cal_card  = cal_card ? 1 : 0;
-	nv->pres_col_mode  = clamp_col_mode(col_mode);
-	nv->pres_xtalk     = clamp_xtalk(xtalk);
+	nv->pres_swap_eyes  = swap_eyes ? 1 : 0;
+	nv->pres_cal_card   = cal_card ? 1 : 0;
+	nv->pres_col_mode   = clamp_col_mode(col_mode);
+	nv->pres_depth_view = depth_view ? 1 : 0;
+	nv->pres_xtalk      = clamp_xtalk(xtalk);
 	pthread_mutex_unlock(&nv->pres_mtx);
 }
 
@@ -1706,7 +1851,7 @@ void nv3d_presenter_detach(nv3d_ctx *nv)
 }
 
 int nv3d_configure(nv3d_ctx *nv, double disp_hz, int seq, double emit_override_hz,
-                   double phase_us, double shutter_us)
+                   double poll_hz, double phase_us, double shutter_us)
 {
 	if (!nv) return -1;
 	if (disp_hz < 30.0) disp_hz = 30.0;
@@ -1715,6 +1860,9 @@ int nv3d_configure(nv3d_ctx *nv, double disp_hz, int seq, double emit_override_h
 	if (emit_override_hz < 0.0) emit_override_hz = 0.0;
 	if (emit_override_hz > 0.0 && emit_override_hz < 30.0) emit_override_hz = 30.0;
 	if (emit_override_hz > 180.0) emit_override_hz = 180.0;
+	if (poll_hz < 0.0 || !isfinite(poll_hz)) poll_hz = 0.0;
+	if (poll_hz > 0.0 && poll_hz < 25.0) poll_hz = 25.0;
+	if (poll_hz > 180.0) poll_hz = 180.0;
 
 	pthread_mutex_lock(&nv->mtx);
 	if (fabs(disp_hz - nv->req_disp_hz) > 0.5) {
@@ -1730,6 +1878,7 @@ int nv3d_configure(nv3d_ctx *nv, double disp_hz, int seq, double emit_override_h
 	nv->req_disp_hz = disp_hz;
 	nv->req_seq = seq;
 	nv->req_emit_override_hz = emit_override_hz;
+	nv->req_poll_hz = poll_hz;
 	nv->req_phase_us = phase_us;
 	nv->req_shutter_us = shutter_us;
 	nv->cfg_dirty = 1;
@@ -1919,16 +2068,17 @@ void nv3d_poll_input(nv3d_ctx *nv, int32_t out[3])
 	pthread_mutex_unlock(&nv->mtx);
 }
 
-/* Fill out[20]:
+/* Fill out[22]:
  * [0]=sent, [1]=errs, [2]=avg_usb_us, [3]=jitter_rms_us, [4]=eff_shutter_us,
  * [5]=disp_pll_hz, [6]=emit_hz, [7]=resolved_seq, [8]=hw_enabled, [9]=harmonic_lock,
  * [10]=p1431_in_spec, [11]=reacquires,
  * [12]=pres_attached, [13]=pres_meas_hz, [14]=pres_max_dt_ms, [15]=pres_gl_errs,
  * [16]=vrr_state (0=VSYNC, 1=VRR_LOCKED, 2=VRR_FALLBACK, 3=VRR_PROBING),
- * [17]=req_vrr_hz, [18]=crystal_hz, [19]=crystal_n */
-void nv3d_stats(nv3d_ctx *nv, double out[20])
+ * [17]=req_vrr_hz, [18]=crystal_hz, [19]=crystal_n,
+ * [20]=usb_poll_hz (decimated 0xAA sync Hz), [21]=poll_div */
+void nv3d_stats(nv3d_ctx *nv, double out[22])
 {
-	memset(out, 0, 20 * sizeof(double));
+	memset(out, 0, 22 * sizeof(double));
 	if (!nv) return;
 	pthread_mutex_lock(&nv->mtx);
 	double dp = nv->disp_period_us > 1.0 ? nv->disp_period_us : (1e6 / nv->req_disp_hz);
@@ -1937,13 +2087,20 @@ void nv3d_stats(nv3d_ctx *nv, double out[20])
 	double ehz = (nv->req_emit_override_hz >= 30.0)
 	             ? nv->req_emit_override_hz
 	             : (dhz / (double)SEQ_TAB[seq].div);
+	double active_ehz = nv->hw_emit_hz > 1.0 ? nv->hw_emit_hz : ehz;
+	int pdiv = nv->hw_poll_div >= 1 ? nv->hw_poll_div : 1;
+	if (!nv->hw_initialized && nv->req_poll_hz >= 25.0 && nv->req_poll_hz < active_ehz - 0.5) {
+		pdiv = (int)llround(active_ehz / nv->req_poll_hz);
+		if (pdiv < 2) pdiv = 2;
+		if (pdiv > 20) pdiv = 20;
+	}
 	out[0]  = (double)nv->sent;
 	out[1]  = (double)nv->errs;
 	out[2]  = nv->send_us_n ? nv->send_us_acc / (double)nv->send_us_n : 0.0;
 	out[3]  = sqrt(nv->jitter_sq_ema);
 	out[4]  = nv->eff_shutter_us;
 	out[5]  = dhz;
-	out[6]  = nv->hw_emit_hz > 1.0 ? nv->hw_emit_hz : ehz;
+	out[6]  = active_ehz;
 	out[7]  = (double)seq;
 	out[8]  = (double)nv->hw_enabled;
 	out[9]  = (double)nv->harmonic_lock;
@@ -1951,6 +2108,8 @@ void nv3d_stats(nv3d_ctx *nv, double out[20])
 	out[11] = (double)nv->reacquires;
 	out[18] = nv->crystal_period_us > 100.0 ? (1e6 / nv->crystal_period_us) : dhz;
 	out[19] = (double)nv->crystal_n;
+	out[20] = nv->hw_initialized ? nv->hw_usb_poll_hz : (active_ehz / (double)pdiv);
+	out[21] = (double)pdiv;
 	pthread_mutex_unlock(&nv->mtx);
 
 	pthread_mutex_lock(&nv->pres_mtx);
@@ -2032,22 +2191,23 @@ JNIEXPORT jint JNICALL Java_io_github_lasimeri_nv3dvision_NativeEmitter_nPresent
 }
 
 JNIEXPORT void JNICALL Java_io_github_lasimeri_nv3dvision_NativeEmitter_nPresenterPublish(
-	JNIEnv *env, jclass cls, jlong ptr, jint texL, jint texR, jint w, jint h,
-	jboolean swapEyes, jboolean calCard, jint colMode, jfloat xtalk)
+	JNIEnv *env, jclass cls, jlong ptr, jint texL, jint texR, jint depthL, jint depthR,
+	jint w, jint h, jboolean swapEyes, jboolean calCard, jint colMode, jboolean depthView, jfloat xtalk)
 {
 	(void)env; (void)cls;
 	nv3d_presenter_publish((nv3d_ctx *)(intptr_t)ptr, (uint32_t)texL, (uint32_t)texR,
-	                       (int)w, (int)h, swapEyes ? 1 : 0, calCard ? 1 : 0,
-	                       (int)colMode, (float)xtalk);
+	                       (uint32_t)depthL, (uint32_t)depthR, (int)w, (int)h,
+	                       swapEyes ? 1 : 0, calCard ? 1 : 0, (int)colMode,
+	                       depthView ? 1 : 0, (float)xtalk);
 }
 
 JNIEXPORT void JNICALL Java_io_github_lasimeri_nv3dvision_NativeEmitter_nPresenterSetFlags(
 	JNIEnv *env, jclass cls, jlong ptr, jboolean swapEyes, jboolean calCard,
-	jint colMode, jfloat xtalk)
+	jint colMode, jboolean depthView, jfloat xtalk)
 {
 	(void)env; (void)cls;
 	nv3d_presenter_set_flags((nv3d_ctx *)(intptr_t)ptr, swapEyes ? 1 : 0, calCard ? 1 : 0,
-	                         (int)colMode, (float)xtalk);
+	                         (int)colMode, depthView ? 1 : 0, (float)xtalk);
 }
 
 JNIEXPORT void JNICALL Java_io_github_lasimeri_nv3dvision_NativeEmitter_nSetVrr(
@@ -2073,11 +2233,11 @@ JNIEXPORT void JNICALL Java_io_github_lasimeri_nv3dvision_NativeEmitter_nPresent
 
 JNIEXPORT jint JNICALL Java_io_github_lasimeri_nv3dvision_NativeEmitter_nConfigure(
 	JNIEnv *env, jclass cls, jlong ptr, jdouble disp_hz, jint seq,
-	jdouble emit_override_hz, jdouble phase_us, jdouble shutter_us)
+	jdouble emit_override_hz, jdouble poll_hz, jdouble phase_us, jdouble shutter_us)
 {
 	(void)env; (void)cls;
 	return (jint)nv3d_configure((nv3d_ctx *)(intptr_t)ptr, disp_hz, seq,
-	                            emit_override_hz, phase_us, shutter_us);
+	                            emit_override_hz, poll_hz, phase_us, shutter_us);
 }
 
 JNIEXPORT void JNICALL Java_io_github_lasimeri_nv3dvision_NativeEmitter_nReacquire(
@@ -2123,10 +2283,12 @@ JNIEXPORT void JNICALL Java_io_github_lasimeri_nv3dvision_NativeEmitter_nStats(
 	JNIEnv *env, jclass cls, jlong ptr, jdoubleArray jout)
 {
 	(void)cls;
-	double tmp[20];
+	double tmp[22];
 	nv3d_stats((nv3d_ctx *)(intptr_t)ptr, tmp);
-	if (jout && (*env)->GetArrayLength(env, jout) >= 20) {
-		(*env)->SetDoubleArrayRegion(env, jout, 0, 20, tmp);
+	if (jout) {
+		jsize len = (*env)->GetArrayLength(env, jout);
+		if (len > 22) len = 22;
+		if (len > 0) (*env)->SetDoubleArrayRegion(env, jout, 0, len, tmp);
 	}
 }
 

@@ -24,7 +24,7 @@ DEPS="$BUILD/deps"
 CLASSES="$BUILD/classes"
 NATIVE_OUT="$CLASSES/assets/nv3dvision/native"
 DIST="$ROOT/dist"
-OUT_JAR="$DIST/nv3dvision-4.5.0+mc26.3.jar"
+OUT_JAR="$DIST/nv3dvision-5.0.0+mc26.3.jar"
 
 mkdir -p "$DEPS" "$CLASSES" "$DIST"
 
@@ -46,6 +46,9 @@ CP="$CP:$MC_DIR/libraries/org/lwjgl/lwjgl/3.4.3/lwjgl-3.4.3.jar"
 CP="$CP:$MC_DIR/libraries/org/lwjgl/lwjgl-sdl/3.4.3/lwjgl-sdl-3.4.3.jar"
 CP="$CP:$MC_DIR/libraries/org/jspecify/jspecify/1.0.0/jspecify-1.0.0.jar"
 CP="$CP:$MC_DIR/libraries/it/unimi/dsi/fastutil/8.5.18/fastutil-8.5.18.jar"
+for j in "$MC_DIR"/libraries/org/ow2/asm/asm-tree/*/*.jar "$MC_DIR"/libraries/org/ow2/asm/asm/*/*.jar; do
+  [ -f "$j" ] && CP="$CP:$j"
+done
 for j in "$DEPS"/*.jar; do
   CP="$CP:$j"
 done

@@ -73,7 +73,7 @@ public final class Nv3dVisionClient implements ClientModInitializer {
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
                 registerCommands(dispatcher));
 
-        LOG.info("[nv3dvision] Initialized v4.5.0 (default swapped R/L eyes, 90.00 Hz VRR Alt = 45.00 Hz/eye [30-90 Hz] & 45.00 Hz pair sync [30-60 Hz], Col-Shut1px, xt=0%)");
+        LOG.info("[nv3dvision] Initialized v5.0.0 (exact 120.00 Hz = 60.00 Hz/eye, decimated 60 Hz USB 0xAA sync [30-60 Hz poll_div>=2], swapped R/L, per-eye hardware depth & Iris temporal sync, Col-Shut1px xt=0%)");
     }
 
     private static void onClientTick(Minecraft mc) {
@@ -223,6 +223,22 @@ public final class Nv3dVisionClient implements ClientModInitializer {
                             + (eng.config().calCard ? "ON" : "OFF")));
                     return 1;
                 }))
+                .then(ClientCommands.literal("depth").executes(ctx -> {
+                    StereoEngine eng = StereoEngine.get();
+                    eng.config().depthView = !eng.config().depthView;
+                    eng.markConfigDirtyAndSave();
+                    ctx.getSource().sendFeedback(Component.literal("[NV3D] Per-Eye Depth Buffer Visualizer: "
+                            + (eng.config().depthView ? "ON (L/R live depth)" : "OFF")));
+                    return 1;
+                }))
+                .then(ClientCommands.literal("depth-sync").executes(ctx -> {
+                    StereoEngine eng = StereoEngine.get();
+                    eng.config().depthSync = !eng.config().depthSync;
+                    eng.markConfigDirtyAndSave();
+                    ctx.getSource().sendFeedback(Component.literal("[NV3D] Per-Eye Hardware Depth Sync: "
+                            + (eng.config().depthSync ? "ON" : "OFF")));
+                    return 1;
+                }))
                 .then(ClientCommands.literal("vrr")
                         .then(ClientCommands.literal("off").executes(ctx -> {
                             StereoEngine eng = StereoEngine.get();
@@ -234,10 +250,10 @@ public final class Nv3dVisionClient implements ClientModInitializer {
                         }))
                         .then(ClientCommands.literal("auto").executes(ctx -> {
                             StereoEngine eng = StereoEngine.get();
-                            eng.config().vrrSyncHz = 90.0;
+                            eng.config().vrrSyncHz = 120.0;
                             eng.config().vrrForce = false;
                             eng.markConfigDirtyAndSave();
-                            ctx.getSource().sendFeedback(Component.literal("[NV3D] VRR Pacer AUTO 90.00 Hz (smart fullscreen/Always VRR probe + windowed 120 Hz fallback)"));
+                            ctx.getSource().sendFeedback(Component.literal("[NV3D] Sync locked to exact 120.00 Hz (60.00 Hz/eye: native VSync on 120Hz, VRR on >120Hz)"));
                             return 1;
                         }))
                         .then(ClientCommands.literal("force")
@@ -348,17 +364,18 @@ public final class Nv3dVisionClient implements ClientModInitializer {
                             StereoEngine eng = StereoEngine.get();
                             StereoConfig c = eng.config();
                             c.colMode = NativeEmitter.COL_SHUT_1PX;
-                            c.vrrSyncHz = 0.0;
+                            c.vrrSyncHz = 120.0;
                             c.vrrForce = false;
                             c.seqMode = NativeEmitter.SEQ_ALT;
                             c.emitOverrideHz = 0.0;
+                            c.pollSyncHz = 60.0;
                             c.phaseUs = 5000.0;
-                            c.shutterUs = 2400.0;
-                            c.xtalk = 0.04f;
+                            c.shutterUs = 1200.0;
+                            c.xtalk = 0.00f;
                             c.targetGameFps = 30.0;
                             eng.markConfigDirtyAndSave();
                             ctx.getSource().sendFeedback(Component.literal(
-                                    "[NV3D] Applied G70NC 120Hz anti-flicker preset: Col-Shut1px, 120Hz Alt (60Hz/eye), ph=5000us, sh=2400us, xt=4%, 30.00 FPS"));
+                                    "[NV3D] Applied exact 120.00 Hz (60.00 Hz/eye) preset: Col-Shut1px, Poll 60Hz (div 2), ph=5000us, sh=1200us, xt=0%, 30.00 FPS"));
                             return 1;
                         }))
                         .then(ClientCommands.literal("g70nc144").executes(ctx -> {
@@ -392,21 +409,34 @@ public final class Nv3dVisionClient implements ClientModInitializer {
                 .then(ClientCommands.literal("poll")
                         .then(ClientCommands.literal("auto").executes(ctx -> {
                             StereoEngine eng = StereoEngine.get();
+                            eng.config().pollSyncHz = 60.0;
                             eng.config().emitOverrideHz = 0.0;
                             eng.markConfigDirtyAndSave();
                             ctx.getSource().sendFeedback(Component.literal(
-                                    "[NV3D] Emitter polling set to VRR/VSync-Harmonic AUTO"));
+                                    "[NV3D] Decimated USB 0xAA sync polling set to 60.0 Hz (poll_div=2 on 120 Hz -> 60 Hz/eye Z locked)"));
                             return 1;
                         }))
-                        .then(ClientCommands.argument("hz", DoubleArgumentType.doubleArg(30.0, 180.0))
+                        .then(ClientCommands.literal("full").executes(ctx -> {
+                            StereoEngine eng = StereoEngine.get();
+                            eng.config().pollSyncHz = 0.0;
+                            eng.config().emitOverrideHz = 0.0;
+                            eng.markConfigDirtyAndSave();
+                            ctx.getSource().sendFeedback(Component.literal(
+                                    "[NV3D] USB 0xAA sync polling set to 1:1 un-decimated (poll_div=1)"));
+                            return 1;
+                        }))
+                        .then(ClientCommands.argument("hz", DoubleArgumentType.doubleArg(30.0, 120.0))
                                 .executes(ctx -> {
                                     double hz = DoubleArgumentType.getDouble(ctx, "hz");
                                     StereoEngine eng = StereoEngine.get();
-                                    eng.config().emitOverrideHz = hz;
+                                    eng.config().pollSyncHz = hz;
+                                    eng.config().emitOverrideHz = 0.0;
                                     eng.markConfigDirtyAndSave();
+                                    double sw = eng.statEmitHz() > 1.0 ? eng.statEmitHz() : 120.0;
+                                    int pdiv = hz < sw - 0.5 ? Math.max(2, Math.min(20, (int) Math.round(sw / hz))) : 1;
                                     ctx.getSource().sendFeedback(Component.literal(
-                                            String.format("[NV3D] Emitter polling forced to %.2f Hz (%.2f Hz/eye)%s",
-                                                    hz, hz * 0.5, hz < 85.0 ? " (WARN: <85Hz is below P1431 shutter lock floor!)" : "")));
+                                            String.format("[NV3D] USB 0xAA sync poll=%.1f Hz (poll_div=%d -> %.2f Hz USB on %.2f Hz / %.2f Hz/eye Z)",
+                                                    hz, pdiv, sw / pdiv, sw, sw * 0.5)));
                                     return 1;
                                 })))
                 .then(ClientCommands.literal("seq")
@@ -485,16 +515,17 @@ public final class Nv3dVisionClient implements ClientModInitializer {
         boolean vrr90 = eng.isVrrLowRateProfile();
         double ehz = eng.statEmitHz();
         src.sendFeedback(Component.literal(String.format(
-                "[NV3D v4.5] %s [%s] (%s xt=%.0f%%) | Game %.2f/%.0f FPS | Pres %.2f Hz (max %.1fms) | PLL %.2f Hz | IR %.2f Hz (%.2f/e) [%s%s%s] | USB %.1fus (sent %.0f err %.0f rea %.0f jit %.1fus) | Sep=%.2f%% IPD=%.3f Conv=%.1f Ph=%.0f Sh=%.0f %s 3DX=%s Hand3D=%s",
+                "[NV3D v5.0] %s [%s] (%s xt=%.0f%%) | Game %.2f/%.0f FPS | Pres %.2f Hz (max %.1fms) | PLL %.2f Hz | IR %.2f Hz (%.2f/e) Poll %.1fHz (d%d) [%s%s%s] | USB %.1fus (sent %.0f err %.0f rea %.0f jit %.1fus) | DepthSync=%s Sep=%.2f%% IPD=%.3f Conv=%.1f Ph=%.0f Sh=%.0f %s 3DX=%s Hand3D=%s",
                 cfg.enabled ? (eng.isDecoupledAttached() ? "DECOUPLED" : "FALLBACK") : "OFF",
                 eng.vrrBadge(),
                 cfg.colModeName(), cfg.activeXtalk(vrr90) * 100.0f,
                 eng.measuredStereoFps(), cfg.targetGameFps,
                 eng.measuredPresentHz(), eng.presMaxDtMs(), eng.statDispPllHz(),
-                ehz, ehz * 0.5, eng.resolvedSeqLabel(),
+                ehz, ehz * 0.5, eng.statUsbPollHz(), eng.statPollDiv(), eng.resolvedSeqLabel(),
                 eng.statP1431InSpec() ? "" : " SUB-SPEC<85Hz!",
                 eng.statHarmonic() ? "" : " NON-HARM!",
                 eng.statUsbUs(), eng.statSent(), eng.statErrs(), eng.statReacquires(), eng.statJitterUs(),
+                eng.hasDepthSync() ? "ON" : (cfg.depthSync ? "ARMED" : "OFF"),
                 eng.effectiveInfParallaxPct(), cfg.ipdBlocks, cfg.convergenceBlocks,
                 cfg.activePhaseUs(vrr90), eng.statEffShutterUs(),
                 cfg.swapEyes ? "R/L" : "L/R",

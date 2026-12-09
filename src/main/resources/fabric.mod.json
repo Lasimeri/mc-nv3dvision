@@ -1,9 +1,9 @@
 {
   "schemaVersion": 1,
   "id": "nv3dvision",
-  "version": "4.5.0+mc26.3",
+  "version": "5.0.0+mc26.3",
   "name": "NVIDIA 3D Vision 2 Stereo",
-  "description": "True 3-thread decoupled 30.00 FPS stereo + VRR-wired Col-Shut1px (default swapped R/L eyes, 30-60 Hz sync / 30-90 Hz per-eye switching) + NVIDIA 3D Vision Dev Guide camera/hand/crosshair + FX2LP crystal-trimmed USB IR driver (0955:7003 -> 0955:0007).",
+  "description": "True 3-thread decoupled 30.00 FPS stereo + exact 120.00 Hz (60.00 Hz/eye) Col-Shut1px + decimated 30-60 Hz FX2LP USB IR sync (poll_div >= 2) + atomic per-eye hardware depth & Iris temporal isolation.",
   "authors": ["lasimeri"],
   "license": "MIT",
   "environment": "client",
