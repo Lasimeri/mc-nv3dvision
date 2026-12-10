@@ -1,4 +1,4 @@
-/* nv3d_mc.c (v4.7.2): 3-thread decoupled EGL presenter + Col-Shut1px GLSL 330 Core + libusb-1.0
+/* nv3d_mc.c (v4.7.3): 3-thread decoupled EGL presenter + Col-Shut1px GLSL 330 Core + libusb-1.0
  * + JNI driver for Minecraft 26.3 NVIDIA 3D Vision 2 (P854 0955:7003->0955:0007 + P1431).
  *
  * The master clock is the DISPLAY, observed, never assumed. Every commit carries a
@@ -960,8 +960,6 @@ enum {
 
 	NV3D_VRR_VSYNC     = 0,
 	NV3D_VRR_LOCKED    = 1,
-	NV3D_VRR_FALLBACK  = 2,
-	NV3D_VRR_PROBING   = 3,
 
 	CYCLE_HOLD2     = 4u,
 	CYCLE_BFI       = 4u,
@@ -1237,11 +1235,10 @@ typedef struct nv3d_ctx {
 	EGLContext egl_game_ctx;
 	EGLContext egl_pres_ctx;
 
-	/* VRR Pacing & Auto-Probe Control (protected by pres_mtx) */
-	double req_vrr_hz;     /* 0 = unthrottled VSync/VRR max, 30..180 = VRR-paced display+IR Hz */
-	int req_vrr_force;     /* 0 = smart probe + windowed fallback, 1 = force VRR pace unconditionally */
-	int vrr_state;         /* NV3D_VRR_* */
-	int vrr_reprobe_req;   /* Triggered on F11 fullscreen toggle, resize, or target change */
+	/* Explicit presentation mode control (protected by pres_mtx; never auto-switched) */
+	double req_vrr_hz;     /* 0 = display-locked (one frame per compositor cycle), 30..180 = explicit CPU-paced Hz */
+	int req_vrr_force;     /* retained for ABI compatibility; CPU pacing never probes or falls back */
+	int vrr_state;         /* NV3D_VRR_VSYNC (0) or NV3D_VRR_LOCKED (1) */
 	int is_fullscreen;
 
 	/* Published triple-buffered stereo pair / DIBR payload (written by Thread 1, latched by Thread 2) */
@@ -2653,12 +2650,9 @@ static void *nv3d_present_thread(void *arg)
 	int swaps_win = 0;
 	double max_dt_win = 0.0;
 
-	/* VRR pacing & quantization-detection probe state */
+	/* Explicit CPU-pacer state (no probing, no automatic fallback) */
 	double next_pace_us = 0.0;
 	double prev_vrr_hz = -1.0;
-	int probe_frames = 0;
-	double probe_t0_us = 0.0;
-	EGLint last_win_w = 0, last_win_h = 0;
 
 	while (1) {
 		pthread_mutex_lock(&nv->pres_mtx);
@@ -2695,10 +2689,6 @@ static void *nv3d_present_thread(void *arg)
 		int render_mode   = nv->req_render_mode;
 		float stab_alpha  = nv->req_stab_alpha;
 		double vrr_hz     = nv->req_vrr_hz;
-		int vrr_force     = nv->req_vrr_force;
-		int reprobe       = nv->vrr_reprobe_req;
-		nv->vrr_reprobe_req = 0;
-		int vrr_state     = nv->vrr_state;
 		pthread_mutex_unlock(&nv->pres_mtx);
 
 		if (render_mode == NV3D_RENDER_DIBR_DAV2) {
@@ -2711,29 +2701,18 @@ static void *nv3d_present_thread(void *arg)
 		if (win_w < 1) win_w = 1;
 		if (win_h < 1) win_h = 1;
 
-		/* Window resize / F11 fullscreen transition triggers fresh VRR lock probe */
-		if (last_win_w > 0 && (win_w != last_win_w || win_h != last_win_h)) {
-			reprobe = 1;
-		}
-		last_win_w = win_w;
-		last_win_h = win_h;
-
-		if (fabs(vrr_hz - prev_vrr_hz) > 0.1 || reprobe) {
+		/* Only explicit user changes to req_vrr_hz alter presentation pacing; window resizes
+		 * and fullscreen transitions never probe, reset, or fall back automatically. */
+		if (fabs(vrr_hz - prev_vrr_hz) > 0.1) {
 			prev_vrr_hz = vrr_hz;
 			next_pace_us = 0.0;
-			probe_frames = 0;
-			probe_t0_us = 0.0;
-			if (vrr_hz >= 30.0) {
-				vrr_state = vrr_force ? NV3D_VRR_LOCKED : NV3D_VRR_PROBING;
-			} else {
-				vrr_state = NV3D_VRR_VSYNC;
-			}
+			int new_st = (vrr_hz >= 30.0) ? NV3D_VRR_LOCKED : NV3D_VRR_VSYNC;
 			pthread_mutex_lock(&nv->pres_mtx);
-			nv->vrr_state = vrr_state;
+			nv->vrr_state = new_st;
 			pthread_mutex_unlock(&nv->pres_mtx);
 
 			pthread_mutex_lock(&nv->mtx);
-			nv->vrr_locked_hz = (!nv->fb_ok && vrr_state == NV3D_VRR_LOCKED && vrr_hz >= 30.0) ? vrr_hz : 0.0;
+			nv->vrr_locked_hz = (!nv->fb_ok && new_st == NV3D_VRR_LOCKED) ? vrr_hz : 0.0;
 			if (vrr_hz >= 30.0) {
 				nv->disp_period_us = 1e6 / vrr_hz;
 				nv->track_nom_period_us = nv->disp_period_us;
@@ -2827,8 +2806,7 @@ static void *nv3d_present_thread(void *arg)
 			}
 		}
 
-		int pace_active = (vrr_hz >= 30.0) &&
-		                  (vrr_force || vrr_state == NV3D_VRR_LOCKED || vrr_state == NV3D_VRR_PROBING);
+		int pace_active = (vrr_hz >= 30.0);
 
 		double paced_hz = pace_active ? vrr_hz : 0.0;
 		if (nv->fb_ok && paced_hz != nv->fb_paced_hz) {
@@ -2914,42 +2892,6 @@ static void *nv3d_present_thread(void *arg)
 			nv->pair_epoch++;
 			pthread_cond_broadcast(&nv->pair_cv);
 			pthread_mutex_unlock(&nv->pair_mtx);
-		}
-
-		/* Evaluate VRR probe over 18 post-warmup swaps (~188 ms): detect KWin windowed quantization! */
-		if (vrr_state == NV3D_VRR_PROBING && !vrr_force && vrr_hz >= 30.0) {
-			double ts_us = (double)t_swap * 1e-3;
-			probe_frames++;
-			if (probe_frames == 4) {
-				probe_t0_us = ts_us;
-			} else if (probe_frames >= 22 && probe_t0_us > 0.0) {
-				double probe_hz = 18.0e6 / (ts_us - probe_t0_us);
-				int new_st = (fabs(probe_hz - vrr_hz) <= 3.5) ? NV3D_VRR_LOCKED : NV3D_VRR_FALLBACK;
-				vrr_state = new_st;
-				if (new_st == NV3D_VRR_FALLBACK) {
-					next_pace_us = 0.0;
-					fprintf(stderr,
-					        "[nv3d_mc] VRR probe %.1f Hz realized %.1f Hz (compositor quantized, e.g. windowed Vrr:Automatic) -> native VSync fallback (press F11 for VRR)\n",
-					        vrr_hz, probe_hz);
-				} else {
-					fprintf(stderr, "[nv3d_mc] VRR LOCKED at %.2f Hz (target %.2f Hz)\n", probe_hz, vrr_hz);
-				}
-				pthread_mutex_lock(&nv->pres_mtx);
-				nv->vrr_state = new_st;
-				pthread_mutex_unlock(&nv->pres_mtx);
-
-				pthread_mutex_lock(&nv->mtx);
-				if (new_st == NV3D_VRR_LOCKED && !nv->fb_ok) {
-					nv->vrr_locked_hz = vrr_hz;
-					nv->disp_period_us = 1e6 / vrr_hz;
-					nv->track_nom_period_us = nv->disp_period_us;
-					nv->crystal_n = 0;
-					nv->crystal_period_us = nv->disp_period_us;
-				} else if (new_st != NV3D_VRR_LOCKED) {
-					nv->vrr_locked_hz = 0.0;
-				}
-				pthread_mutex_unlock(&nv->mtx);
-			}
 		}
 
 		if (prev_swap_ns > 0) {
@@ -3197,27 +3139,20 @@ void nv3d_set_vrr(nv3d_ctx *nv, double vrr_hz, int vrr_force)
 	if (fabs(nv->req_vrr_hz - vrr_hz) > 0.05 || nv->req_vrr_force != vf) {
 		nv->req_vrr_hz = vrr_hz;
 		nv->req_vrr_force = vf;
-		nv->vrr_reprobe_req = 1;
-		nv->vrr_state = (vrr_hz >= 30.0) ? (vf ? NV3D_VRR_LOCKED : NV3D_VRR_PROBING) : NV3D_VRR_VSYNC;
+		nv->vrr_state = (vrr_hz >= 30.0) ? NV3D_VRR_LOCKED : NV3D_VRR_VSYNC;
 	}
 	pthread_mutex_unlock(&nv->pres_mtx);
 
 	pthread_mutex_lock(&nv->mtx);
-	nv->vrr_locked_hz = (vrr_hz >= 30.0 && vf && !nv->fb_ok) ? vrr_hz : 0.0;
+	nv->vrr_locked_hz = (vrr_hz >= 30.0 && !nv->fb_ok) ? vrr_hz : 0.0;
 	pthread_mutex_unlock(&nv->mtx);
 }
 
 void nv3d_notify_fullscreen(nv3d_ctx *nv, int is_fullscreen)
 {
 	if (!nv) return;
-	int fs = is_fullscreen ? 1 : 0;
 	pthread_mutex_lock(&nv->pres_mtx);
-	if (nv->is_fullscreen != fs) {
-		nv->is_fullscreen = fs;
-		if (nv->req_vrr_hz >= 30.0) {
-			nv->vrr_reprobe_req = 1;
-		}
-	}
+	nv->is_fullscreen = is_fullscreen ? 1 : 0;
 	pthread_mutex_unlock(&nv->pres_mtx);
 }
 
@@ -3375,7 +3310,6 @@ int nv3d_presenter_attach(nv3d_ctx *nv)
 	nv->ready_valid = 0;
 	nv->pub_gen = 0;
 	nv->pub_fence = NULL;
-	nv->vrr_reprobe_req = 1;
 	nv->fb_paced_hz = 0.0;
 	nv->fb_ok = nv3d_fb_setup(nv);
 	pthread_mutex_lock(&nv->mtx);
@@ -3781,7 +3715,7 @@ void nv3d_poll_input(nv3d_ctx *nv, int32_t out[3])
  * [5]=disp_pll_hz, [6]=emit_hz, [7]=resolved_seq, [8]=hw_enabled, [9]=harmonic_lock,
  * [10]=p1431_in_spec, [11]=reacquires,
  * [12]=pres_attached, [13]=pres_meas_hz, [14]=pres_max_dt_ms, [15]=pres_gl_errs,
- * [16]=vrr_state (0=VSYNC, 1=VRR_LOCKED, 2=VRR_FALLBACK, 3=VRR_PROBING),
+ * [16]=vrr_state (0=VSYNC, 1=VRR_LOCKED),
  * [17]=req_vrr_hz, [18]=crystal_hz, [19]=crystal_n */
 void nv3d_stats(nv3d_ctx *nv, double out[20])
 {

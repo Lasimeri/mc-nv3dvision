@@ -77,7 +77,6 @@ public final class StereoEngine {
     private boolean decoupledAttached = false;
     private boolean decoupleFailed = false;
     private boolean pendingDetach = false;
-    private boolean lastVrr90Active = false;
 
     /* Display & exact 30.00 FPS game-thread pacing */
     private double detectedDispHz = 120.0;
@@ -185,21 +184,13 @@ public final class StereoEngine {
     public boolean isDecoupledAttached(){ return decoupledAttached; }
     public boolean hasEmitter()         { return NativeEmitter.hasEmitter(nativeHandle); }
 
-    /** True when VRR pacing is actively locked/probing near <= 105 Hz (selects 90 Hz G70NC calibration). */
-    public boolean isVrrLowRateProfile() {
-        int st = statVrrState();
-        boolean vrrActive = (st == NativeEmitter.VRR_LOCKED || st == NativeEmitter.VRR_PROBING);
-        return vrrActive && cfg.vrrSyncHz >= 30.0 && cfg.vrrSyncHz <= 105.0;
-    }
-
     public void markConfigDirtyAndSave() {
         cfg.clamp();
         emitterCfgDirty = true;
         vrrCfgDirty = true;
         if (nativeHandle != 0L) {
-            boolean vrr90 = isVrrLowRateProfile();
             NativeEmitter.presenterSetFlags(nativeHandle, cfg.swapEyes, cfg.calCard,
-                    cfg.colMode, cfg.activeXtalk(vrr90));
+                    cfg.colMode, cfg.xtalk);
             String dav2Dir = configDir != null ? configDir.resolve("nv3dvision").toAbsolutePath().toString() : "";
             NativeEmitter.setDibrOptions(nativeHandle, cfg.renderMode, cfg.depthStab, cfg.sbsExact1080, dav2Dir);
         }
@@ -299,12 +290,6 @@ public final class StereoEngine {
             pairCountWindow = 0;
         }
 
-        if (nativeHandle != 0L && mc != null && mc.getWindow() != null) {
-            boolean fs = mc.getWindow().isExclusiveFullscreen()
-                    || (mc.options != null && Boolean.TRUE.equals(mc.options.fullscreen().get()));
-            NativeEmitter.notifyFullscreen(nativeHandle, fs);
-        }
-
         if (nowNs - lastMonitorPollNs > 2_000_000_000L) {
             lastMonitorPollNs = nowNs;
             double hz = queryMonitorHz(mc);
@@ -320,34 +305,23 @@ public final class StereoEngine {
             NativeEmitter.stats(nativeHandle, nativeStats);
             NativeEmitter.dibrStats(nativeHandle, dibrStats);
             NativeEmitter.displayStats(nativeHandle, displayStats);
-            boolean vrr90Now = isVrrLowRateProfile();
-            if (vrr90Now != lastVrr90Active) {
-                lastVrr90Active = vrr90Now;
-                emitterCfgDirty = true;
-            }
         }
 
-        boolean vrrJustUpdated = false;
         if (vrrCfgDirty && nativeHandle != 0L) {
             vrrCfgDirty = false;
-            vrrJustUpdated = true;
             NativeEmitter.setVrr(nativeHandle, cfg.vrrSyncHz, cfg.vrrForce);
             NativeEmitter.stats(nativeHandle, nativeStats);
         }
 
         if (emitterCfgDirty && nativeHandle != 0L) {
             emitterCfgDirty = false;
-            boolean vrrActive = vrrJustUpdated ? (cfg.vrrSyncHz >= 30.0)
-                    : (statVrrState() == NativeEmitter.VRR_LOCKED || statVrrState() == NativeEmitter.VRR_PROBING);
-            boolean vrr90 = vrrActive && cfg.vrrSyncHz >= 30.0 && cfg.vrrSyncHz <= 105.0;
-            lastVrr90Active = vrr90;
-            double targetDispHz = (vrrActive && cfg.vrrSyncHz >= 30.0) ? cfg.vrrSyncHz : detectedDispHz;
+            double targetDispHz = (cfg.vrrSyncHz >= 30.0) ? cfg.vrrSyncHz : detectedDispHz;
             double maxSh = NativeEmitter.maxShutterUs(targetDispHz, cfg.seqMode, cfg.emitOverrideHz);
-            double effSh = Math.min(cfg.activeShutterUs(vrr90), maxSh);
+            double effSh = Math.min(cfg.shutterUs, maxSh);
             NativeEmitter.configure(nativeHandle, targetDispHz, cfg.seqMode,
-                    cfg.emitOverrideHz, cfg.activePhaseUs(vrr90), effSh);
+                    cfg.emitOverrideHz, cfg.phaseUs, effSh);
             NativeEmitter.presenterSetFlags(nativeHandle, cfg.swapEyes, cfg.calCard,
-                    cfg.colMode, cfg.activeXtalk(vrr90));
+                    cfg.colMode, cfg.xtalk);
             String dav2Dir = configDir != null ? configDir.resolve("nv3dvision").toAbsolutePath().toString() : "";
             NativeEmitter.setDibrOptions(nativeHandle, cfg.renderMode, cfg.depthStab, cfg.sbsExact1080, dav2Dir);
         }
@@ -412,10 +386,9 @@ public final class StereoEngine {
             int rc = NativeEmitter.presenterAttach(nativeHandle);
             if (rc == 0) {
                 decoupledAttached = true;
-                boolean vrr90 = isVrrLowRateProfile();
                 NativeEmitter.presenterSetFlags(nativeHandle, cfg.swapEyes, cfg.calCard,
-                        cfg.colMode, cfg.activeXtalk(vrr90));
-                LOG.info("[nv3dvision] Decoupled VRR-wired Col-Shut1px Present Thread ATTACHED (vrr={}Hz, mode={}, render={})",
+                        cfg.colMode, cfg.xtalk);
+                LOG.info("[nv3dvision] Decoupled Col-Shut1px Present Thread ATTACHED (vrr={}Hz, mode={}, render={})",
                         String.format("%.1f", cfg.vrrSyncHz), cfg.colModeName(), cfg.renderModeName());
             } else {
                 decoupleFailed = true;
@@ -451,10 +424,9 @@ public final class StereoEngine {
     private void publishCurrentDibrSlot(int w, int h, int glDepth) {
         int glCol = ringGlId[writeSlot][0];
         if (decoupledAttached && nativeHandle != 0L && glCol != 0) {
-            boolean vrr90 = isVrrLowRateProfile();
             NativeEmitter.presenterPublishDibr(nativeHandle, glCol, glDepth, w, h,
                     snapM00, snapM22, snapM32, lastEffIpd, cfg.convergenceBlocks,
-                    cfg.swapEyes, cfg.calCard, cfg.colMode, cfg.activeXtalk(vrr90));
+                    cfg.swapEyes, cfg.calCard, cfg.colMode, cfg.xtalk);
         }
         writeSlot = (writeSlot + 1) % RING_SLOTS;
         pairCountWindow++;
@@ -473,9 +445,8 @@ public final class StereoEngine {
         int glL = ringGlId[writeSlot][0];
         int glR = ringGlId[writeSlot][1];
         if (decoupledAttached && nativeHandle != 0L && glL != 0 && glR != 0) {
-            boolean vrr90 = isVrrLowRateProfile();
             NativeEmitter.presenterPublish(nativeHandle, glL, glR, w, h,
-                    cfg.swapEyes, cfg.calCard, cfg.colMode, cfg.activeXtalk(vrr90));
+                    cfg.swapEyes, cfg.calCard, cfg.colMode, cfg.xtalk);
         }
         writeSlot = (writeSlot + 1) % RING_SLOTS;
         pairCountWindow++;
@@ -716,12 +687,9 @@ public final class StereoEngine {
     public double statDisplayHz()       { return displayStats[6] > 100.0 ? 1e6 / displayStats[6] : 0.0; }
 
     public String vrrBadge() {
-        return switch (statVrrState()) {
-            case NativeEmitter.VRR_LOCKED   -> String.format("VRR %.0fHz", cfg.vrrSyncHz);
-            case NativeEmitter.VRR_PROBING  -> String.format("VRR-PROBE %.0fHz", cfg.vrrSyncHz);
-            case NativeEmitter.VRR_FALLBACK -> String.format("VSYNC (F11=VRR%.0f)", cfg.vrrSyncHz);
-            default                         -> String.format("DISPLAY-LOCK %.2fHz", statDispPllHz());
-        };
+        return (cfg.vrrSyncHz >= 30.0)
+                ? String.format("CPU-PACE %.0fHz", cfg.vrrSyncHz)
+                : String.format("DISPLAY-LOCK %.2fHz", statDispPllHz());
     }
 
     public String resolvedSeqLabel() {

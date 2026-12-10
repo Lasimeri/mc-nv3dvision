@@ -20,7 +20,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Fabric 26.3 client initializer for NVIDIA 3D Vision 2 (v4.7.2).
+ * Fabric 26.3 client initializer for NVIDIA 3D Vision 2 (v4.7.3).
  * Wires VRR-locked 3D sync, Col-Shut1px, NVIDIA Developer Guide stereo controls, and /stereo3d commands.
  */
 public final class Nv3dVisionClient implements ClientModInitializer {
@@ -73,13 +73,12 @@ public final class Nv3dVisionClient implements ClientModInitializer {
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
                 registerCommands(dispatcher));
 
-        LOG.info("[nv3dvision] Initialized v4.7.2 (display-locked: 1-frame step confirm, immediate USB wake + 2-packet relock burst, 36-frame rate follower, reaction-time logging; default 144 Hz: 72 Hz/eye, 48 Hz sync, 24 FPS game | Dual, DIBR-Z, DIBR-DAv2 & Full-SBS)");
+        LOG.info("[nv3dvision] Initialized v4.7.3 (display-locked, zero auto mode/profile switching: 1-frame step confirm, immediate USB wake + 2-packet relock burst, 36-frame rate follower, reaction-time logging | Dual, DIBR-Z, DIBR-DAv2 & Full-SBS)");
     }
 
     private static void onClientTick(Minecraft mc) {
         StereoEngine eng = StereoEngine.get();
         StereoConfig cfg = eng.config();
-        boolean vrr90 = eng.isVrrLowRateProfile();
 
         String hwMsg = eng.pollHardwareControls();
         if (hwMsg != null) {
@@ -111,43 +110,43 @@ public final class Nv3dVisionClient implements ClientModInitializer {
         }
         while (keyPhaseDec.consumeClick()) {
             double cyc = 2.0e6 / Math.max(30.0, eng.statEmitHz() > 1.0 ? eng.statEmitHz() : 90.0);
-            double ph = ((cfg.activePhaseUs(vrr90) - 250.0) % cyc + cyc) % cyc;
-            cfg.setActivePhaseUs(vrr90, ph);
+            double ph = ((cfg.phaseUs - 250.0) % cyc + cyc) % cyc;
+            cfg.phaseUs = ph;
             eng.markConfigDirtyAndSave();
-            toast(mc, String.format("Shutter Phase (%s): %.0f us", vrr90 ? "VRR90" : "120Hz", ph));
+            toast(mc, String.format("Shutter Phase: %.0f us", ph));
         }
         while (keyPhaseInc.consumeClick()) {
             double cyc = 2.0e6 / Math.max(30.0, eng.statEmitHz() > 1.0 ? eng.statEmitHz() : 90.0);
-            double ph = (cfg.activePhaseUs(vrr90) + 250.0) % cyc;
-            cfg.setActivePhaseUs(vrr90, ph);
+            double ph = (cfg.phaseUs + 250.0) % cyc;
+            cfg.phaseUs = ph;
             eng.markConfigDirtyAndSave();
-            toast(mc, String.format("Shutter Phase (%s): %.0f us", vrr90 ? "VRR90" : "120Hz", ph));
+            toast(mc, String.format("Shutter Phase: %.0f us", ph));
         }
         while (keyShutterDec.consumeClick()) {
-            double sh = Math.max(250.0, cfg.activeShutterUs(vrr90) - 100.0);
-            cfg.setActiveShutterUs(vrr90, sh);
+            double sh = Math.max(250.0, cfg.shutterUs - 100.0);
+            cfg.shutterUs = sh;
             eng.markConfigDirtyAndSave();
-            toast(mc, String.format("Shutter Width (%s): %.0f us", vrr90 ? "VRR90" : "120Hz", sh));
+            toast(mc, String.format("Shutter Width: %.0f us", sh));
         }
         while (keyShutterInc.consumeClick()) {
-            double dispHz = vrr90 ? cfg.vrrSyncHz : eng.detectedDispHz();
+            double dispHz = (cfg.vrrSyncHz >= 30.0) ? cfg.vrrSyncHz : eng.detectedDispHz();
             double maxSh = NativeEmitter.maxShutterUs(dispHz, cfg.seqMode, cfg.emitOverrideHz);
-            double sh = Math.min(maxSh, cfg.activeShutterUs(vrr90) + 100.0);
-            cfg.setActiveShutterUs(vrr90, sh);
+            double sh = Math.min(maxSh, cfg.shutterUs + 100.0);
+            cfg.shutterUs = sh;
             eng.markConfigDirtyAndSave();
-            toast(mc, String.format("Shutter Width (%s): %.0f us (max %.0f us)", vrr90 ? "VRR90" : "120Hz", sh, maxSh));
+            toast(mc, String.format("Shutter Width: %.0f us (max %.0f us)", sh, maxSh));
         }
         while (keyXtalkDec.consumeClick()) {
-            float xt = Math.max(0.0f, Math.round((cfg.activeXtalk(vrr90) - 0.01f) * 100.0f) / 100.0f);
-            cfg.setActiveXtalk(vrr90, xt);
+            float xt = Math.max(0.0f, Math.round((cfg.xtalk - 0.01f) * 100.0f) / 100.0f);
+            cfg.xtalk = xt;
             eng.markConfigDirtyAndSave();
-            toast(mc, String.format("Crosstalk Cancel (%s): %.0f%%", vrr90 ? "VRR90" : "120Hz", xt * 100.0f));
+            toast(mc, String.format("Crosstalk Cancel: %.0f%%", xt * 100.0f));
         }
         while (keyXtalkInc.consumeClick()) {
-            float xt = Math.min(0.18f, Math.round((cfg.activeXtalk(vrr90) + 0.01f) * 100.0f) / 100.0f);
-            cfg.setActiveXtalk(vrr90, xt);
+            float xt = Math.min(0.18f, Math.round((cfg.xtalk + 0.01f) * 100.0f) / 100.0f);
+            cfg.xtalk = xt;
             eng.markConfigDirtyAndSave();
-            toast(mc, String.format("Crosstalk Cancel (%s): %.0f%%", vrr90 ? "VRR90" : "120Hz", xt * 100.0f));
+            toast(mc, String.format("Crosstalk Cancel: %.0f%%", xt * 100.0f));
         }
     }
 
@@ -360,12 +359,10 @@ public final class Nv3dVisionClient implements ClientModInitializer {
                                 .executes(ctx -> {
                                     float pct = FloatArgumentType.getFloat(ctx, "percent");
                                     StereoEngine eng = StereoEngine.get();
-                                    boolean vrr90 = eng.isVrrLowRateProfile();
-                                    eng.config().setActiveXtalk(vrr90, pct * 0.01f);
+                                    eng.config().xtalk = pct * 0.01f;
                                     eng.markConfigDirtyAndSave();
                                     ctx.getSource().sendFeedback(Component.literal(
-                                            String.format("[NV3D] Linear-RGB Crosstalk Cancel (%s) = %.1f%%",
-                                                    vrr90 ? "VRR90" : "120Hz", pct)));
+                                            String.format("[NV3D] Linear-RGB Crosstalk Cancel = %.1f%%", pct)));
                                     return 1;
                                 })))
                 .then(ClientCommands.literal("sep")
@@ -388,9 +385,8 @@ public final class Nv3dVisionClient implements ClientModInitializer {
                             c.vrrForce = false;
                             c.seqMode = NativeEmitter.SEQ_ALT;
                             c.emitOverrideHz = 0.0;
-                            c.phaseUs90 = 14250.0;
-                            c.shutterUs90 = 2800.0;
-                            c.xtalk90 = 0.00f;
+                            c.phaseUs = 14250.0;
+                            c.shutterUs = 2800.0;
                             c.xtalk = 0.00f;
                             c.targetGameFps = 30.0;
                             eng.markConfigDirtyAndSave();
@@ -489,11 +485,10 @@ public final class Nv3dVisionClient implements ClientModInitializer {
                                 .executes(ctx -> {
                                     double v = DoubleArgumentType.getDouble(ctx, "us");
                                     StereoEngine eng = StereoEngine.get();
-                                    boolean vrr90 = eng.isVrrLowRateProfile();
-                                    eng.config().setActivePhaseUs(vrr90, v);
+                                    eng.config().phaseUs = v;
                                     eng.markConfigDirtyAndSave();
                                     ctx.getSource().sendFeedback(Component.literal(
-                                            String.format("[NV3D] Phase (%s) = %.0f us", vrr90 ? "VRR90" : "120Hz", v)));
+                                            String.format("[NV3D] Phase = %.0f us", v)));
                                     return 1;
                                 })))
                 .then(ClientCommands.literal("shutter")
@@ -501,11 +496,10 @@ public final class Nv3dVisionClient implements ClientModInitializer {
                                 .executes(ctx -> {
                                     double v = DoubleArgumentType.getDouble(ctx, "us");
                                     StereoEngine eng = StereoEngine.get();
-                                    boolean vrr90 = eng.isVrrLowRateProfile();
-                                    eng.config().setActiveShutterUs(vrr90, v);
+                                    eng.config().shutterUs = v;
                                     eng.markConfigDirtyAndSave();
                                     ctx.getSource().sendFeedback(Component.literal(
-                                            String.format("[NV3D] Shutter (%s) = %.0f us", vrr90 ? "VRR90" : "120Hz", v)));
+                                            String.format("[NV3D] Shutter = %.0f us", v)));
                                     return 1;
                                 })))
                 .then(ClientCommands.literal("ipd")
@@ -536,7 +530,6 @@ public final class Nv3dVisionClient implements ClientModInitializer {
     private static void sendStatus(FabricClientCommandSource src) {
         StereoEngine eng = StereoEngine.get();
         StereoConfig cfg = eng.config();
-        boolean vrr90 = eng.isVrrLowRateProfile();
         double ehz = eng.statEmitHz();
         String dibrInfo = cfg.renderMode == NativeEmitter.RENDER_DUAL ? "Dual"
                 : String.format("%s(stab=%.2f%s)", cfg.renderModeName(), cfg.depthStab,
@@ -544,10 +537,10 @@ public final class Nv3dVisionClient implements ClientModInitializer {
                         ? (eng.statDav2Ready() ? String.format(",DAv2=%.1fms", eng.statDav2Ms()) : ",DAv2=fallback-Z")
                         : "");
         src.sendFeedback(Component.literal(String.format(
-                "[NV3D v4.7.2] %s [%s] (%s | %s xt=%.0f%%) | Game %.2f/%.0f FPS | Pres %.2f Hz (max %.1fms) | PLL %.2f Hz | IR %.2f Hz (%.2f/e) [%s%s%s] | USB %.1fus (sent %.0f err %.0f rea %.0f jit %.1fus) | Sep=%.2f%% IPD=%.3f Conv=%.1f Ph=%.0f Sh=%.0f %s 3DX=%s Hand3D=%s | Display %.3f Hz (measured%s) jitter %.0fus commit->display %.1fms steps %.0f discarded %.0f",
+                "[NV3D v4.7.3] %s [%s] (%s | %s xt=%.0f%%) | Game %.2f/%.0f FPS | Pres %.2f Hz (max %.1fms) | PLL %.2f Hz | IR %.2f Hz (%.2f/e) [%s%s%s] | USB %.1fus (sent %.0f err %.0f rea %.0f jit %.1fus) | Sep=%.2f%% IPD=%.3f Conv=%.1f Ph=%.0f Sh=%.0f %s 3DX=%s Hand3D=%s | Display %.3f Hz (measured%s) jitter %.0fus commit->display %.1fms steps %.0f discarded %.0f",
                 cfg.enabled ? (eng.isDecoupledAttached() ? "DECOUPLED" : "FALLBACK") : "OFF",
                 eng.vrrBadge(),
-                cfg.colModeName(), dibrInfo, cfg.activeXtalk(vrr90) * 100.0f,
+                cfg.colModeName(), dibrInfo, cfg.xtalk * 100.0f,
                 eng.measuredStereoFps(), cfg.targetGameFps,
                 eng.measuredPresentHz(), eng.presMaxDtMs(), eng.statDispPllHz(),
                 ehz, ehz * 0.5, eng.resolvedSeqLabel(),
@@ -555,7 +548,7 @@ public final class Nv3dVisionClient implements ClientModInitializer {
                 eng.statHarmonic() ? "" : " NON-HARM!",
                 eng.statUsbUs(), eng.statSent(), eng.statErrs(), eng.statReacquires(), eng.statJitterUs(),
                 eng.effectiveInfParallaxPct(), cfg.ipdBlocks, cfg.convergenceBlocks,
-                cfg.activePhaseUs(vrr90), eng.statEffShutterUs(),
+                cfg.phaseUs, eng.statEffShutterUs(),
                 cfg.swapEyes ? "R/L" : "L/R",
                 cfg.crosshair3d ? "ON" : "OFF",
                 cfg.handStereo ? "ON" : "OFF",

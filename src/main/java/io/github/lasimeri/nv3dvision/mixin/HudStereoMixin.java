@@ -63,7 +63,6 @@ public abstract class HudStereoMixin {
         Minecraft mc = Minecraft.getInstance();
         if (mc == null || mc.font == null) return;
 
-        boolean vrr90 = eng.isVrrLowRateProfile();
         double emitHz = eng.statEmitHz();
         String flags = " [" + eng.vrrBadge() + "]";
         if (!eng.isDecoupledAttached()) flags += " [FALLBACK]";
@@ -79,8 +78,8 @@ public abstract class HudStereoMixin {
                 ? (eng.statDav2Ready() ? String.format("DIBR-DAv2 %.1fms", eng.statDav2Ms()) : "DIBR-Z(fb)")
                 : "DIBR-Z");
         String line1 = String.format(
-                "NV3D v4.7.2 | %s | %s xt=%.0f%% | Game %.1f/%.0f FPS | Pres %.1f Hz (max %.1fms) | IR %.1f Hz (%.1f/e) [%s]%s",
-                rBadge, cfg.colModeName(), cfg.activeXtalk(vrr90) * 100.0f,
+                "NV3D v4.7.3 | %s | %s xt=%.0f%% | Game %.1f/%.0f FPS | Pres %.1f Hz (max %.1fms) | IR %.1f Hz (%.1f/e) [%s]%s",
+                rBadge, cfg.colModeName(), cfg.xtalk * 100.0f,
                 eng.measuredStereoFps(), cfg.targetGameFps,
                 eng.measuredPresentHz(), eng.presMaxDtMs(),
                 emitHz, emitHz * 0.5, eng.resolvedSeqLabel(), flags
@@ -89,7 +88,7 @@ public abstract class HudStereoMixin {
                 "PLL %.2fHz jit %.1fus usb %.0fus err %.0f rea %.0f glErr %.0f | Sep %.1f%% IPD %.2f Conv %.1f | Ph %.0f Sh %.0f | %s%s%s%s",
                 eng.statDispPllHz(), eng.statJitterUs(), eng.statUsbUs(), eng.statErrs(), eng.statReacquires(), eng.presGlErrs(),
                 eng.effectiveInfParallaxPct(), cfg.ipdBlocks, cfg.convergenceBlocks,
-                cfg.activePhaseUs(vrr90), eng.statEffShutterUs() > 1.0 ? eng.statEffShutterUs() : cfg.activeShutterUs(vrr90),
+                cfg.phaseUs, eng.statEffShutterUs() > 1.0 ? eng.statEffShutterUs() : cfg.shutterUs,
                 cfg.swapEyes ? "R/L" : "L/R",
                 cfg.crosshair3d ? " 3DX" : "",
                 cfg.handStereo ? " H3D" : "",
@@ -104,8 +103,7 @@ public abstract class HudStereoMixin {
         int w = Math.max(Math.max(mc.font.width(line1), mc.font.width(line2)), mc.font.width(line3)) + 8;
         gfx.fill(4, 4, 4 + w, 38, 0xA0080C12);
         int col1 = !eng.isDecoupledAttached() ? 0xFFFF6666
-                : (eng.statVrrState() == NativeEmitter.VRR_FALLBACK ? 0xFF66E0FF
-                : (eng.hasEmitter() && eng.statP1431InSpec() && eng.statHarmonic() ? 0xFF55FF99 : 0xFFFFCC44));
+                : (eng.hasEmitter() && eng.statP1431InSpec() && eng.statHarmonic() ? 0xFF55FF99 : 0xFFFFCC44);
         gfx.text(mc.font, line1, 8, 7, col1, true);
         gfx.text(mc.font, line2, 8, 17, 0xFFD0E4FF, true);
         gfx.text(mc.font, line3, 8, 27, eng.statFeedbackOk() ? 0xFFB8F0C8 : 0xFFFF6666, true);

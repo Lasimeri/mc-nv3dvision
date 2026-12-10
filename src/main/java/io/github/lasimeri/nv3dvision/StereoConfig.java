@@ -9,7 +9,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Persistent configuration for NVIDIA 3D Vision 2 (P854 + P1431) in Minecraft 26.3 (v4.7.2).
+ * Persistent configuration for NVIDIA 3D Vision 2 (P854 + P1431) in Minecraft 26.3 (v4.7.3).
  * Since v4.7.0 the display is the master clock: vrrSyncHz = 0 presents one frame per compositor
  * cycle at the panel's own rate and phase is counted from the measured display instant of the
  * eye's frame. A vrrSyncHz of 30..180 paces commits on the CPU clock instead; the compositor then
@@ -43,13 +43,9 @@ public final class StereoConfig {
     public float depthStab = 0.72f;                  /* Temporal depth stabilization strength [0.0..0.95] */
     public boolean sbsExact1080 = true;              /* true = exact 3840x1080 1:1 letterbox in Full-SBS */
 
-    /* Dual optically calibrated G70NC profiles (100.00 Hz VRR default, zero xtalk pedestal lift) */
-    public double phaseUs90 = 14250.0;               /* 90-100 Hz VRR lock */
-    public double shutterUs90 = 2000.0;              /* Clean settled VA window @ 100 Hz */
-    public float xtalk90 = 0.00f;
-
+    /* Single explicit optical profile (never auto-swapped across refresh/VRR states) */
     public double phaseUs = 5600.0;                  /* Window start after the display instant of the eye's frame */
-    public double shutterUs = 1200.0;                /* Clean settled VA window @ 120 Hz (zero flash) */
+    public double shutterUs = 1200.0;                /* Clean settled VA window (zero next-eye overlap) */
     public float xtalk = 0.00f;                      /* Zero gray/white pedestal lift */
 
     /* NVIDIA 3D Vision Developer Guide camera & depth comfort settings */
@@ -61,22 +57,6 @@ public final class StereoConfig {
     public boolean hwControls = false;               /* Disabled by default to prevent phantom IPD/off drift */
     public boolean hudOverlay = true;
     public boolean calCard = false;
-
-    public double activePhaseUs(boolean vrr90)   { return vrr90 ? phaseUs90 : phaseUs; }
-    public double activeShutterUs(boolean vrr90) { return vrr90 ? shutterUs90 : shutterUs; }
-    public float  activeXtalk(boolean vrr90)     { return vrr90 ? xtalk90 : xtalk; }
-
-    public void setActivePhaseUs(boolean vrr90, double v) {
-        if (vrr90) phaseUs90 = v; else phaseUs = v;
-    }
-
-    public void setActiveShutterUs(boolean vrr90, double v) {
-        if (vrr90) shutterUs90 = v; else shutterUs = v;
-    }
-
-    public void setActiveXtalk(boolean vrr90, float v) {
-        if (vrr90) xtalk90 = v; else xtalk = v;
-    }
 
     public void clamp() {
         if (targetGameFps < 10.0 || targetGameFps > 120.0 || !Double.isFinite(targetGameFps)) {
@@ -103,9 +83,6 @@ public final class StereoConfig {
         if (!Float.isFinite(xtalk)) xtalk = 0.00f;
         if (xtalk < 0.0f) xtalk = 0.0f;
         if (xtalk > 0.18f) xtalk = 0.18f;
-        if (!Float.isFinite(xtalk90)) xtalk90 = 0.00f;
-        if (xtalk90 < 0.0f) xtalk90 = 0.0f;
-        if (xtalk90 > 0.18f) xtalk90 = 0.18f;
         if (!Double.isFinite(emitOverrideHz) || emitOverrideHz <= 0.0) {
             emitOverrideHz = 0.0;
         } else {
@@ -118,12 +95,6 @@ public final class StereoConfig {
         if (!Double.isFinite(shutterUs)) shutterUs = 1200.0;
         if (shutterUs < 250.0) shutterUs = 250.0;
         if (shutterUs > 16000.0) shutterUs = 16000.0;
-        if (!Double.isFinite(phaseUs90)) phaseUs90 = 14250.0;
-        if (phaseUs90 < 0.0) phaseUs90 = 0.0;
-        if (phaseUs90 > 35000.0) phaseUs90 = 35000.0;
-        if (!Double.isFinite(shutterUs90)) shutterUs90 = 2000.0;
-        if (shutterUs90 < 250.0) shutterUs90 = 250.0;
-        if (shutterUs90 > 16000.0) shutterUs90 = 16000.0;
         if (!Float.isFinite(ipdBlocks)) ipdBlocks = 0.16f;
         if (ipdBlocks < 0.01f) ipdBlocks = 0.01f;
         if (ipdBlocks > 0.60f) ipdBlocks = 0.60f;
@@ -179,9 +150,6 @@ public final class StereoConfig {
                         migrated = true;
                     }
                     if (cfg.schemaVersion < 4) {
-                        cfg.phaseUs90 = 14250.0;
-                        cfg.shutterUs90 = 2000.0;
-                        cfg.xtalk90 = 0.00f;
                         cfg.ipdBlocks = 0.16f;
                         cfg.convergenceBlocks = 2.0f;
                         cfg.handStereo = true;
@@ -203,9 +171,6 @@ public final class StereoConfig {
                         cfg.phaseUs = 5000.0;
                         cfg.shutterUs = 1200.0;
                         cfg.xtalk = 0.00f;
-                        cfg.phaseUs90 = 14250.0;
-                        cfg.shutterUs90 = 2000.0;
-                        cfg.xtalk90 = 0.00f;
                         if (!keepRender) {
                             cfg.colMode = NativeEmitter.COL_SHUT_1PX;
                             cfg.renderMode = NativeEmitter.RENDER_DUAL;

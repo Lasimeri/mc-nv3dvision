@@ -34,7 +34,7 @@ Under variable refresh KWin flips as soon as its own composite pass finishes, so
 
 Without a Wayland surface or `wp_presentation` the driver falls back to the swap-time PLL of earlier versions and the HUD shows `[!NO-DISPLAY-FEEDBACK]`.
 
-## Default Configuration (`v4.7.2+mc26.3`, `schemaVersion = 17`)
+## Default Configuration (`v4.7.3+mc26.3`, `schemaVersion = 17`)
 
 - **Presentation:** display-locked (`vrrSyncHz = 0`), one frame per compositor cycle at the mode's own rate. The default target is the 3840x2160@143.99 mode: 72 Hz per eye, `0xAA` sync packet every 3rd refresh = 48 Hz.
 - **Game frame-rate:** `targetGameFps = 24.0`, 3 stereo pairs (6 refreshes) per game frame. On a 120 Hz class mode the same build gives 60 Hz per eye, sync at 60 Hz, and `/stereo3d fps 30` restores an exact 2:1.
@@ -65,7 +65,7 @@ Requirements:
 
 ```bash
 ./build.sh
-cp dist/nv3dvision-4.7.2+mc26.3.jar ~/.minecraft/mods/
+cp dist/nv3dvision-4.7.3+mc26.3.jar ~/.minecraft/mods/
 ```
 
 Environment overrides supported by `build.sh`: `JDK`, `MC_DIR`, `MC_JAR`, `FAPI_JAR`, `NVST_FW`.
