@@ -9,7 +9,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Zero-allocation JNI bridge to libnv3d_mc.so (v4.7.1):
+ * Zero-allocation JNI bridge to libnv3d_mc.so (v4.7.2):
  *   - Decoupled pure-C VRR-wired EGL Col-Shut1px / Col-Shut2px / Full-Shut GLSL 330 Presenter
  *   - Native C FX2LP USB IR Pacer Thread (0955:7003 -> 0955:0007, Dynamic VRR Follower + Z crystal trim)
  */

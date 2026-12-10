@@ -20,7 +20,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Fabric 26.3 client initializer for NVIDIA 3D Vision 2 (v4.7.1).
+ * Fabric 26.3 client initializer for NVIDIA 3D Vision 2 (v4.7.2).
  * Wires VRR-locked 3D sync, Col-Shut1px, NVIDIA Developer Guide stereo controls, and /stereo3d commands.
  */
 public final class Nv3dVisionClient implements ClientModInitializer {
@@ -73,7 +73,7 @@ public final class Nv3dVisionClient implements ClientModInitializer {
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
                 registerCommands(dispatcher));
 
-        LOG.info("[nv3dvision] Initialized v4.7.1 (display-locked: one frame per compositor cycle, emitter and eye parity driven by wp_presentation display instants; default cadence on a 144 Hz mode: 72 Hz per eye, 48 Hz sync, 24 FPS game | Dual, DIBR-Z, DIBR-DAv2 & Full-SBS)");
+        LOG.info("[nv3dvision] Initialized v4.7.2 (display-locked: 1-frame step confirm, immediate USB wake + 2-packet relock burst, 36-frame rate follower, reaction-time logging; default 144 Hz: 72 Hz/eye, 48 Hz sync, 24 FPS game | Dual, DIBR-Z, DIBR-DAv2 & Full-SBS)");
     }
 
     private static void onClientTick(Minecraft mc) {
@@ -544,7 +544,7 @@ public final class Nv3dVisionClient implements ClientModInitializer {
                         ? (eng.statDav2Ready() ? String.format(",DAv2=%.1fms", eng.statDav2Ms()) : ",DAv2=fallback-Z")
                         : "");
         src.sendFeedback(Component.literal(String.format(
-                "[NV3D v4.7.1] %s [%s] (%s | %s xt=%.0f%%) | Game %.2f/%.0f FPS | Pres %.2f Hz (max %.1fms) | PLL %.2f Hz | IR %.2f Hz (%.2f/e) [%s%s%s] | USB %.1fus (sent %.0f err %.0f rea %.0f jit %.1fus) | Sep=%.2f%% IPD=%.3f Conv=%.1f Ph=%.0f Sh=%.0f %s 3DX=%s Hand3D=%s | Display %.3f Hz (measured%s) jitter %.0fus commit->display %.1fms steps %.0f discarded %.0f",
+                "[NV3D v4.7.2] %s [%s] (%s | %s xt=%.0f%%) | Game %.2f/%.0f FPS | Pres %.2f Hz (max %.1fms) | PLL %.2f Hz | IR %.2f Hz (%.2f/e) [%s%s%s] | USB %.1fus (sent %.0f err %.0f rea %.0f jit %.1fus) | Sep=%.2f%% IPD=%.3f Conv=%.1f Ph=%.0f Sh=%.0f %s 3DX=%s Hand3D=%s | Display %.3f Hz (measured%s) jitter %.0fus commit->display %.1fms steps %.0f discarded %.0f",
                 cfg.enabled ? (eng.isDecoupledAttached() ? "DECOUPLED" : "FALLBACK") : "OFF",
                 eng.vrrBadge(),
                 cfg.colModeName(), dibrInfo, cfg.activeXtalk(vrr90) * 100.0f,

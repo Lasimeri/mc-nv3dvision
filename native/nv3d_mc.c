@@ -1,4 +1,4 @@
-/* nv3d_mc.c (v4.7.1): 3-thread decoupled EGL presenter + Col-Shut1px GLSL 330 Core + libusb-1.0
+/* nv3d_mc.c (v4.7.2): 3-thread decoupled EGL presenter + Col-Shut1px GLSL 330 Core + libusb-1.0
  * + JNI driver for Minecraft 26.3 NVIDIA 3D Vision 2 (P854 0955:7003->0955:0007 + P1431).
  *
  * The master clock is the DISPLAY, observed, never assumed. Every commit carries a
@@ -32,6 +32,7 @@
 #include <EGL/egl.h>
 #include <GL/gl.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <jni.h>
 #include <libusb.h>
 #include <link.h>
@@ -987,18 +988,23 @@ static const double PLL_OUTLIER_US = 2200.0;
  * shifts all later flips (deviations are only positive), which drags an integrator up to
  * 1227 ppm off the true period (measured in game, 93 s, 16 steps). The period is the mode's
  * minimum frame time, measured from clean runs only (DPER_*), and the loop corrects phase only.
- * A deviation above the step threshold that repeats on consecutive frames is a real move of
- * the timeline: the PLL re-anchors on the measured instant and the emitter reacquires.
- * Native: 400 us, two frames whose deviations agree within 150 us. The firmware slews phase at
- * most 5.33 us per sync packet (about 256 us/s), so a shift above 400 us would take it more
- * than about 1.5 s; a reacquire is faster. CPU-paced commits scatter by milliseconds around
- * their grid, so that mode keeps 2200 us, 400 us agreement and 4 frames. */
+ * Under variable refresh flips cannot land closer than one period, so a late flip is never
+ * undone; timestamp noise is about +/-40 us, far below 400 us, so one native frame above
+ * 400 us is a confirmed timeline move: the PLL re-anchors on the measured instant and wakes
+ * the USB pacer immediately for a 2-packet re-lock burst. The firmware slews phase at most
+ * 5.33 us per sync packet (about 256 us/s), so a shift above 400 us would take it more than
+ * about 1.5 s; an immediate reacquire lands in 2 to 15 ms. CPU-paced commits scatter by
+ * milliseconds around their grid, so that mode keeps 2200 us, 400 us agreement and 4 frames.
+ * The native rate follower requires 36 consecutive intervals within 200 us before adopting a
+ * new mode period, preventing loading-stall jitter from hijacking disp_period_us. */
 static const double DPLL_ALPHA           = 0.08;
 static const double DPLL_STEP_NATIVE_US  = 400.0;
 static const double DPLL_MATCH_NATIVE_US = 150.0;
 static const double DPLL_MATCH_PACED_US  = 400.0;
-static const int    DPLL_CONFIRM_NATIVE  = 2;
+static const int    DPLL_CONFIRM_NATIVE  = 1;
 static const int    DPLL_CONFIRM_PACED   = 4;
+static const int    DPLL_RATE_CONFIRM    = 36;
+static const double DPLL_RATE_MATCH_US   = 200.0;
 
 /* Native period estimator. The period is the mode's minimum frame time, and only frames that
  * are not late show it; instants carry about +/-40 us of noise.
@@ -1115,6 +1121,9 @@ typedef struct nv3d_ctx {
 	int want_enabled;
 	int cfg_dirty;
 	int reacquire_req;
+	double reacq_disp_us;    /* hardware display instant that triggered reacquire_req (0 if manual) */
+	double reacq_req_us;     /* CLOCK_MONOTONIC when reacquire_req was raised */
+	double relock_print_us;  /* CLOCK_MONOTONIC of the last printed emitter relock telemetry line */
 	int req_seq;
 	double req_disp_hz;
 	double req_emit_override_hz;
@@ -1181,6 +1190,8 @@ typedef struct nv3d_ctx {
 	struct wl_event_queue *wl_queue;
 	struct wl_proxy *wp_pres;
 	uint32_t pres_clock_id;
+	uint32_t fb_refresh_ns;  /* last wp_presentation_feedback.presented refresh (ns) */
+	uint32_t fb_flags;       /* last wp_presentation_feedback.presented flags */
 	int fb_ok;               /* feedback usable: wp_presentation bound, clock is CLOCK_MONOTONIC */
 	double fb_paced_hz;      /* > 0 while the presenter paces commits on the CPU clock */
 	uint32_t fb_head;
@@ -1555,6 +1566,62 @@ static inline int compute_poll_div(double emit_hz)
 	return d;
 }
 
+static inline struct timespec us_to_timespec(double us)
+{
+	if (us < 0.0) us = 0.0;
+	time_t sec = (time_t)(us * 1e-6);
+	long nsec = (long)((us - (double)sec * 1e6) * 1e3);
+	if (nsec < 0L) nsec = 0L;
+	if (nsec >= 1000000000L) { sec++; nsec -= 1000000000L; }
+	return (struct timespec){ sec, nsec };
+}
+
+static inline int nv3d_pacer_urgent(const nv3d_ctx *nv)
+{
+	return __atomic_load_n(&nv->die, __ATOMIC_ACQUIRE) ||
+	       !__atomic_load_n(&nv->want_enabled, __ATOMIC_ACQUIRE) ||
+	       __atomic_load_n(&nv->pres_col_mode, __ATOMIC_ACQUIRE) == NV3D_COL_SBS ||
+	       __atomic_load_n(&nv->cfg_dirty, __ATOMIC_ACQUIRE) ||
+	       __atomic_load_n(&nv->reacquire_req, __ATOMIC_ACQUIRE);
+}
+
+/* Interruptible CLOCK_MONOTONIC sleep for Thread 3: wakes immediately on nv->cv when a
+ * reacquire, config change, disable or shutdown arrives; otherwise holds < 1 us RMS via
+ * stepped 80 us nanosleep + 380 us x86 pause spin. Returns 1 if interrupted, 0 at target_us. */
+static int nv3d_pacer_sleep_until(nv3d_ctx *nv, double target_us, double reserve_us)
+{
+	double rem = target_us - now_us();
+	if (rem > reserve_us + 250.0) {
+		double wake = target_us - reserve_us;
+		struct timespec ts = us_to_timespec(wake);
+		pthread_mutex_lock(&nv->mtx);
+		while (!nv->die && nv->want_enabled && nv->pres_col_mode != NV3D_COL_SBS &&
+		       !nv->cfg_dirty && !nv->reacquire_req) {
+			if (now_us() >= wake) break;
+			int rc = pthread_cond_timedwait(&nv->cv, &nv->mtx, &ts);
+			if (rc == ETIMEDOUT) break;
+		}
+		int urgent = nv->die || !nv->want_enabled || nv->pres_col_mode == NV3D_COL_SBS ||
+		             nv->cfg_dirty || nv->reacquire_req;
+		pthread_mutex_unlock(&nv->mtx);
+		if (urgent) return 1;
+	}
+	while ((rem = target_us - now_us()) > 380.0) {
+		if (nv3d_pacer_urgent(nv)) return 1;
+		struct timespec sl = { 0, 80000L };
+		nanosleep(&sl, NULL);
+	}
+	while (now_us() < target_us) {
+		if (nv3d_pacer_urgent(nv)) return 1;
+#if defined(__x86_64__) || defined(__i386__)
+		__asm__ volatile("pause" ::: "memory");
+#else
+		sched_yield();
+#endif
+	}
+	return nv3d_pacer_urgent(nv);
+}
+
 static void sleep_until_us(double target_us, double reserve_us)
 {
 	double rem = target_us - now_us();
@@ -1603,6 +1670,10 @@ static void *nv3d_pacer(void *arg)
 	nv3d_ctx *nv = (nv3d_ctx *)arg;
 	int64_t next_k = 0;
 	int pacing = 0;
+	int relock_burst = 0;
+	double burst_disp_us = 0.0;
+	double burst_req_us = 0.0;
+	double burst_write_us = 0.0;
 	int prev_seq = -1;
 	int prev_pdiv = -1;
 	double prev_ov = -1.0;
@@ -1625,10 +1696,11 @@ static void *nv3d_pacer(void *arg)
 				nv->hw_enabled = 0;
 				nv->hw_initialized = 0;
 				pacing = 0;
+				relock_burst = 0;
 			}
 			if (nv->die) break;
 			struct timespec wt;
-			clock_gettime(CLOCK_REALTIME, &wt);
+			clock_gettime(CLOCK_MONOTONIC, &wt);
 			wt.tv_nsec += 100000000L;
 			if (wt.tv_nsec >= 1000000000L) { wt.tv_sec++; wt.tv_nsec -= 1000000000L; }
 			pthread_cond_timedwait(&nv->cv, &nv->mtx, &wt);
@@ -1704,7 +1776,15 @@ static void *nv3d_pacer(void *arg)
 		int reacq = nv->hw_initialized && nv->reacquire_req;
 		int need_cfg = nv->cfg_dirty || !nv->hw_initialized || mode_changed || z_trim || hz_jump || reacq;
 		int full_init = !nv->hw_initialized || (seq != prev_seq);
-		if (need_cfg) { nv->cfg_dirty = 0; nv->reacquire_req = 0; }
+		double req_disp_us = 0.0, req_ts_us = 0.0;
+		if (need_cfg) {
+			req_disp_us = nv->reacq_disp_us;
+			req_ts_us = nv->reacq_req_us;
+			__atomic_store_n(&nv->cfg_dirty, 0, __ATOMIC_RELEASE);
+			__atomic_store_n(&nv->reacquire_req, 0, __ATOMIC_RELEASE);
+			nv->reacq_disp_us = 0.0;
+			nv->reacq_req_us = 0.0;
+		}
 		nv->hw_poll_div = pdiv;
 		nv->harmonic_lock = is_harmonic;
 		nv->p1431_in_spec = in_spec;
@@ -1717,15 +1797,28 @@ static void *nv3d_pacer(void *arg)
 		 * carries X, is always the last write. */
 		if (need_cfg) {
 			if (hw_apply_timing(nv, eff_emit_hz, ph, sh, full_init) == 0) {
+				double t_wr_done = now_us();
 				nv3d_pacer_cfg_done(nv, seq, pdiv, z_trim, reacq || z_trim || hz_jump, mode_changed);
 				prev_seq = seq;
 				prev_pdiv = pdiv;
 				prev_ov = ov_hz;
-				if (mode_changed) { pacing = 0; }
+				if (mode_changed) { pacing = 0; relock_burst = 0; }
+				/* On a non-initial reacquire (or Z trim / rate jump), fire a 2-packet
+				 * off-grid burst: packet A at the very next refresh, packet B one period
+				 * later, then return to the steady step_k (48 Hz) grid with >= 2 periods
+				 * gap so FX2LP 0x04E1..0x0570 never sees a third 1-period packet and
+				 * leaves RCAP2L/H locked at crystal-trimmed Z. */
+				if (!use_override && (reacq || z_trim || hz_jump)) {
+					relock_burst = 2;
+					pacing = 0;
+					burst_disp_us = reacq ? req_disp_us : 0.0;
+					burst_req_us = reacq ? req_ts_us : 0.0;
+					burst_write_us = t_wr_done;
+				}
 			} else {
 				pthread_mutex_lock(&nv->mtx);
 				nv->errs++;
-				nv->cfg_dirty = 1;
+				__atomic_store_n(&nv->cfg_dirty, 1, __ATOMIC_RELEASE);
 				pthread_mutex_unlock(&nv->mtx);
 				usleep(4000);
 				continue;
@@ -1741,20 +1834,22 @@ static void *nv3d_pacer(void *arg)
 		if (!use_override) {
 			t_now = now_us();
 			int64_t toff = (int64_t)sd->trig_off;
-			if (!pacing || ((next_k - toff) % step_k) != 0) {
+			int64_t grid_step = (relock_burst > 0) ? div : step_k;
+			if (!pacing || ((next_k - toff) % grid_step) != 0) {
 				int64_t cur_k = k_ref + (int64_t)floor((t_now - t_ref) / disp_p);
-				next_k = (floor_div_i64(cur_k - toff, step_k) + 1) * step_k + toff;
+				next_k = (floor_div_i64(cur_k - toff, grid_step) + 1) * grid_step + toff;
 				pacing = 1;
 			}
 			deadline = t_ref + (double)(next_k - k_ref) * disp_p;
-			if (deadline < t_now - 1.5 * disp_p || deadline > t_now + 3.0 * (double)step_k * disp_p) {
+			if (deadline < t_now - 1.5 * disp_p || deadline > t_now + 3.0 * (double)grid_step * disp_p) {
 				int64_t cur_k = k_ref + (int64_t)floor((t_now - t_ref) / disp_p);
-				next_k = (floor_div_i64(cur_k - toff, step_k) + 1) * step_k + toff;
+				next_k = (floor_div_i64(cur_k - toff, grid_step) + 1) * grid_step + toff;
 				deadline = t_ref + (double)(next_k - k_ref) * disp_p;
 			}
 			unsigned slot = (unsigned)next_k & (unsigned)(sd->cycle - 1u);
 			logical_right = (int)((sd->eye_mask >> slot) & 1u);
 		} else {
+			relock_burst = 0;
 			double ep = 1e6 / eff_emit_hz;
 			t_now = now_us();
 			pthread_mutex_lock(&nv->mtx);
@@ -1775,14 +1870,16 @@ static void *nv3d_pacer(void *arg)
 		}
 
 		t_now = now_us();
-		if (nv->hw_poll_ok && nv->want_hw_poll && (t_now - last_hw_poll_us) >= 100000.0 && (deadline - t_now) > 4500.0) {
+		if (relock_burst == 0 && nv->hw_poll_ok && nv->want_hw_poll &&
+		    (t_now - last_hw_poll_us) >= 100000.0 && (deadline - t_now) > 4500.0) {
 			last_hw_poll_us = t_now;
 			poll_hardware_controls(nv);
 		}
-		sleep_until_us(deadline, 1400.0);
+		if (nv3d_pacer_sleep_until(nv, deadline, 1400.0)) continue;
 
 		pthread_mutex_lock(&nv->mtx);
-		int go = !nv->die && nv->want_enabled && nv->hw_enabled && (nv->hw_seq == seq) && (nv->hw_poll_div == pdiv) && (nv->pres_col_mode != NV3D_COL_SBS);
+		int go = !nv->die && nv->want_enabled && nv->hw_enabled && !nv->cfg_dirty && !nv->reacquire_req &&
+		         (nv->hw_seq == seq) && (nv->hw_poll_div == pdiv) && (nv->pres_col_mode != NV3D_COL_SBS);
 		double bound = nv->boundary_us;
 		int pflip = nv->parity_flip;
 		pthread_mutex_unlock(&nv->mtx);
@@ -1790,11 +1887,27 @@ static void *nv3d_pacer(void *arg)
 
 		double t_fire = now_us();
 		double jitter = t_fire - deadline;
+		int64_t sent_k = next_k;
+		int was_burst_a = (!use_override && relock_burst == 2);
 		/* If a kernel stall delayed wake by > 600 us, skip ONLY this single 0xAA packet:
 		 * FX2LP coasts cleanly on 12 MHz crystal for up to 40 periods with ZERO eye swap
 		 * and ZERO 0x140D reacquire cascade! */
 		if (jitter > 600.0) {
-			if (!use_override) next_k += step_k;
+			if (!use_override) {
+				if (relock_burst > 0) {
+					relock_burst--;
+					if (relock_burst > 0) {
+						next_k += div;
+					} else {
+						int64_t toff = (int64_t)sd->trig_off;
+						int64_t g = (floor_div_i64(next_k - toff, step_k) + 1) * step_k + toff;
+						if (pdiv >= 2 && (g - next_k) < 2 * div) g += step_k;
+						next_k = g;
+					}
+				} else {
+					next_k += step_k;
+				}
+			}
 			continue;
 		}
 
@@ -1811,6 +1924,7 @@ static void *nv3d_pacer(void *arg)
 		int rc = bulk_out(nv->dev, NVST_EP_EYE, pkt, sizeof pkt, 10);
 		double dt = now_us() - t_fire;
 
+		int log_relock = 0;
 		pthread_mutex_lock(&nv->mtx);
 		if (rc == 0) {
 			nv->sent++;
@@ -1819,11 +1933,39 @@ static void *nv3d_pacer(void *arg)
 			nv->jitter_sq_ema = nv->jitter_sq_ema > 0.0
 			                    ? 0.96 * nv->jitter_sq_ema + 0.04 * jitter * jitter
 			                    : jitter * jitter;
+			if (was_burst_a && burst_disp_us > 0.0) {
+				if (nv->relock_print_us <= 0.0 ||
+				    t_fire - nv->relock_print_us >= (double)NV3D_STEP_PRINT_GAP_US) {
+					nv->relock_print_us = t_fire;
+					log_relock = 1;
+				}
+			}
 		} else {
 			nv->errs++;
 		}
 		pthread_mutex_unlock(&nv->mtx);
-		if (!use_override) next_k += step_k;
+		if (log_relock) {
+			fprintf(stderr, "[nv3d_mc] emitter relock: slot %lld, wake->write %.2f ms, write->pktA %.2f ms, flip->pktA %.2f ms\n",
+			        (long long)sent_k,
+			        (burst_write_us - burst_req_us) * 1e-3,
+			        (t_fire - burst_write_us) * 1e-3,
+			        (t_fire - burst_disp_us) * 1e-3);
+		}
+		if (!use_override) {
+			if (relock_burst > 0) {
+				relock_burst--;
+				if (relock_burst > 0) {
+					next_k += div;
+				} else {
+					int64_t toff = (int64_t)sd->trig_off;
+					int64_t g = (floor_div_i64(next_k - toff, step_k) + 1) * step_k + toff;
+					if (pdiv >= 2 && (g - next_k) < 2 * div) g += step_k;
+					next_k = g;
+				}
+			} else {
+				next_k += step_k;
+			}
+		}
 	}
 
 	if (nv->hw_enabled) {
@@ -2125,9 +2267,11 @@ static int nv3d_step_record(nv3d_ctx *nv, int kind, double t_us, int64_t slot, d
 static void nv3d_display_hint(nv3d_ctx *nv, int64_t slot_k, double t_disp_us, double t_commit_us)
 {
 	int paced = nv->fb_paced_hz >= 30.0;
-	int ev_print = 0, ev_kind = 0;
+	int ev_print = 0, ev_kind = 0, ev_first_lock = 0;
 	double ev_err = 0.0, ev_period = 0.0;
+	double t_detect = now_us();
 	uint64_t ev_skip = 0;
+	uint32_t ev_refresh = 0, ev_flags = 0;
 	pthread_mutex_lock(&nv->mtx);
 	nv->fb_native = !paced;
 	nv->fb_presented++;
@@ -2147,6 +2291,9 @@ static void nv3d_display_hint(nv3d_ctx *nv, int64_t slot_k, double t_disp_us, do
 			nv->vrr_rate_cnt = 0;
 			nv3d_period_clear(nv);
 			ev_kind = NV3D_STEP_FIRST_LOCK;
+			ev_first_lock = nv->fb_ok;
+			ev_refresh = nv->fb_refresh_ns;
+			ev_flags = nv->fb_flags;
 		} else {
 			if (paced) nv3d_crystal_reanchor(nv, t_disp_us, slot_k);
 			nv->fb_steps++;
@@ -2159,25 +2306,30 @@ static void nv3d_display_hint(nv3d_ctx *nv, int64_t slot_k, double t_disp_us, do
 		nv->step_cnt = 0;
 		nv->pll_locked = 1;
 		nv->fb_locked = 1;
-		nv->reacquire_req = 1;
+		nv->reacq_disp_us = t_disp_us;
+		nv->reacq_req_us = t_detect;
+		__atomic_store_n(&nv->reacquire_req, 1, __ATOMIC_RELEASE);
+		pthread_cond_signal(&nv->cv);
 		ev_print = nv3d_step_record(nv, ev_kind, t_disp_us, slot_k, 0.0, &ev_skip);
 		goto out;
 	}
 
 	/* Native rate follower: the mode's real refresh rate is whatever the panel does (measured
 	 * 119.944 Hz on a mode reported as 119.88 Hz), and a mode change arrives without notice.
-	 * Twelve consecutive consistent intervals more than 3% off the PLL period replace it. */
+	 * Thirty-six consecutive intervals within 200 us and more than 3% off the PLL period
+	 * replace it; loading-stall jitter cannot satisfy 36 tight intervals. */
 	if (!paced && slot_k == nv->fb_prev_k + 1 && nv->prev_raw_swap_us > 0.0) {
 		double d = t_disp_us - nv->prev_raw_swap_us;
 		if (d >= 4000.0 && d <= 35000.0) {
-			if (nv->vrr_dt_ema_us <= 0.0 || fabs(d - nv->vrr_dt_ema_us) > 650.0) {
+			if (nv->vrr_dt_ema_us <= 0.0 || fabs(d - nv->vrr_dt_ema_us) > DPLL_RATE_MATCH_US) {
 				nv->vrr_dt_ema_us = d;
 				nv->vrr_rate_cnt = 1;
 			} else {
 				nv->vrr_dt_ema_us += 0.25 * (d - nv->vrr_dt_ema_us);
 				nv->vrr_rate_cnt++;
 			}
-			if (nv->vrr_rate_cnt >= 12 && fabs(nv->vrr_dt_ema_us - nv->disp_period_us) > 0.03 * nv->disp_period_us) {
+			if (nv->vrr_rate_cnt >= DPLL_RATE_CONFIRM &&
+			    fabs(nv->vrr_dt_ema_us - nv->disp_period_us) > 0.03 * nv->disp_period_us) {
 				ev_err = nv->vrr_dt_ema_us - nv->disp_period_us;
 				nv->disp_period_us = nv->vrr_dt_ema_us;
 				nv->track_nom_period_us = nv->vrr_dt_ema_us;
@@ -2189,7 +2341,10 @@ static void nv3d_display_hint(nv3d_ctx *nv, int64_t slot_k, double t_disp_us, do
 				nv->fb_prev_k = slot_k;
 				nv->step_cnt = 0;
 				nv->vrr_rate_cnt = 0;
-				nv->reacquire_req = 1;
+				nv->reacq_disp_us = t_disp_us;
+				nv->reacq_req_us = t_detect;
+				__atomic_store_n(&nv->reacquire_req, 1, __ATOMIC_RELEASE);
+				pthread_cond_signal(&nv->cv);
 				nv->fb_steps++;
 				ev_kind = NV3D_STEP_RATE_ADOPTED;
 				ev_print = nv3d_step_record(nv, ev_kind, t_disp_us, slot_k, ev_err, &ev_skip);
@@ -2228,7 +2383,10 @@ static void nv3d_display_hint(nv3d_ctx *nv, int64_t slot_k, double t_disp_us, do
 			nv->k_ref = slot_k;
 			nv->step_cnt = 0;
 			if (paced) nv3d_crystal_reanchor(nv, t_disp_us, slot_k);
-			nv->reacquire_req = 1;
+			nv->reacq_disp_us = t_disp_us;
+			nv->reacq_req_us = t_detect;
+			__atomic_store_n(&nv->reacquire_req, 1, __ATOMIC_RELEASE);
+			pthread_cond_signal(&nv->cv);
 			nv->fb_steps++;
 			ev_kind = NV3D_STEP_CONFIRMED;
 			ev_err = err;
@@ -2239,11 +2397,15 @@ out:
 	if (!paced) nv3d_period_feed(nv, slot_k, t_disp_us);
 	ev_period = nv->disp_period_us;
 	pthread_mutex_unlock(&nv->mtx);
+	if (ev_first_lock) {
+		fprintf(stderr, "[nv3d_mc] display first lock: slot %lld, period %.3f us, detect %+.2f ms, wp_refresh %u ns, wp_flags 0x%x\n",
+		        (long long)slot_k, ev_period, (t_detect - t_disp_us) * 1e-3, ev_refresh, ev_flags);
+	}
 	if (ev_print) {
 		char tail[48] = "";
 		if (ev_skip) snprintf(tail, sizeof tail, " (+%llu not printed)", (unsigned long long)ev_skip);
-		fprintf(stderr, "[nv3d_mc] display step: %s, deviation %+.1f us, slot %lld, period %.3f us%s\n",
-		        nv3d_step_names[ev_kind], ev_err, (long long)slot_k, ev_period, tail);
+		fprintf(stderr, "[nv3d_mc] display step: %s, deviation %+.1f us, slot %lld, period %.3f us, detect %+.2f ms%s\n",
+		        nv3d_step_names[ev_kind], ev_err, (long long)slot_k, ev_period, (t_detect - t_disp_us) * 1e-3, tail);
 	}
 }
 
@@ -2255,9 +2417,11 @@ static void nv3d_fb_sync_output(void *data, struct wl_proxy *fb, struct wl_outpu
 static void nv3d_fb_presented(void *data, struct wl_proxy *fb, uint32_t sec_hi, uint32_t sec_lo,
                               uint32_t nsec, uint32_t refresh, uint32_t seq_hi, uint32_t seq_lo, uint32_t flags)
 {
-	(void)refresh; (void)seq_hi; (void)seq_lo; (void)flags;
+	(void)seq_hi; (void)seq_lo;
 	nv3d_fb_slot *s = (nv3d_fb_slot *)data;
 	double t_us = (double)(((uint64_t)sec_hi << 32) | sec_lo) * 1e6 + (double)nsec * 1e-3;
+	s->nv->fb_refresh_ns = refresh;
+	s->nv->fb_flags = flags;
 	s->fb = NULL;
 	wl_proxy_destroy(fb);
 	nv3d_display_hint(s->nv, s->slot_k, t_us, s->t_commit_us);
@@ -2825,7 +2989,11 @@ nv3d_ctx *nv3d_open(const char *fw_path)
 	nv3d_ctx *nv = calloc(1, sizeof *nv);
 	if (!nv) return NULL;
 	pthread_mutex_init(&nv->mtx, NULL);
-	pthread_cond_init(&nv->cv, NULL);
+	pthread_condattr_t cv_attr;
+	pthread_condattr_init(&cv_attr);
+	pthread_condattr_setclock(&cv_attr, CLOCK_MONOTONIC);
+	pthread_cond_init(&nv->cv, &cv_attr);
+	pthread_condattr_destroy(&cv_attr);
 	pthread_mutex_init(&nv->pres_mtx, NULL);
 	pthread_mutex_init(&nv->pair_mtx, NULL);
 	pthread_cond_init(&nv->pair_cv, NULL);
@@ -3406,8 +3574,8 @@ int nv3d_configure(nv3d_ctx *nv, double disp_hz, int seq, double emit_override_h
 	nv->req_emit_override_hz = emit_override_hz;
 	nv->req_phase_us = phase_us;
 	nv->req_shutter_us = shutter_us;
-	nv->cfg_dirty = 1;
-	nv->want_enabled = 1;
+	__atomic_store_n(&nv->cfg_dirty, 1, __ATOMIC_RELEASE);
+	__atomic_store_n(&nv->want_enabled, 1, __ATOMIC_RELEASE);
 	pthread_cond_signal(&nv->cv);
 	pthread_mutex_unlock(&nv->mtx);
 	return 0;
@@ -3416,8 +3584,11 @@ int nv3d_configure(nv3d_ctx *nv, double disp_hz, int seq, double emit_override_h
 void nv3d_reacquire(nv3d_ctx *nv)
 {
 	if (!nv) return;
+	double t_req = now_us();
 	pthread_mutex_lock(&nv->mtx);
-	nv->reacquire_req = 1;
+	nv->reacq_disp_us = 0.0;
+	nv->reacq_req_us = t_req;
+	__atomic_store_n(&nv->reacquire_req, 1, __ATOMIC_RELEASE);
 	pthread_cond_signal(&nv->cv);
 	pthread_mutex_unlock(&nv->mtx);
 }
@@ -3426,8 +3597,8 @@ int nv3d_set_enabled(nv3d_ctx *nv, int on)
 {
 	if (!nv) return -1;
 	pthread_mutex_lock(&nv->mtx);
-	nv->want_enabled = on ? 1 : 0;
-	if (on) nv->cfg_dirty = 1;
+	__atomic_store_n(&nv->want_enabled, on ? 1 : 0, __ATOMIC_RELEASE);
+	if (on) __atomic_store_n(&nv->cfg_dirty, 1, __ATOMIC_RELEASE);
 	pthread_cond_signal(&nv->cv);
 	pthread_mutex_unlock(&nv->mtx);
 	return 0;
@@ -3499,7 +3670,7 @@ void nv3d_vblank_hint(nv3d_ctx *nv, int64_t t_swap_ns, int64_t slot_k)
 				nv->vrr_dt_ema_us += 0.25 * (dt_raw - nv->vrr_dt_ema_us);
 				nv->vrr_rate_cnt++;
 			}
-			if (nv->pll_locked && nv->vrr_rate_cnt >= 12 &&
+			if (nv->pll_locked && nv->vrr_rate_cnt >= DPLL_RATE_CONFIRM &&
 			    fabs(nv->vrr_dt_ema_us - nv->disp_period_us) > 0.03 * nv->disp_period_us) {
 				int64_t base_k = slot_k >= 0 ? slot_k : (nv->k_ref + 1);
 				nv->disp_period_us = nv->vrr_dt_ema_us;
@@ -3512,7 +3683,10 @@ void nv3d_vblank_hint(nv3d_ctx *nv, int64_t t_swap_ns, int64_t slot_k)
 				nv->last_z_trim_us = 0.0;
 				nv->step_cnt = 0;
 				nv->vrr_rate_cnt = 0;
-				nv->reacquire_req = 1;
+				nv->reacq_disp_us = 0.0;
+				nv->reacq_req_us = now_us();
+				__atomic_store_n(&nv->reacquire_req, 1, __ATOMIC_RELEASE);
+				pthread_cond_signal(&nv->cv);
 				nv->prev_raw_swap_us = ts;
 				pthread_mutex_unlock(&nv->mtx);
 				return;
@@ -3563,7 +3737,10 @@ void nv3d_vblank_hint(nv3d_ctx *nv, int64_t t_swap_ns, int64_t slot_k)
 					nv->t_ref_us = ts;
 					nv->k_ref = new_k;
 					if (!vrr_master) nv->last_drawn_k = new_k;
-					nv->reacquire_req = 1;
+					nv->reacq_disp_us = 0.0;
+					nv->reacq_req_us = now_us();
+					__atomic_store_n(&nv->reacquire_req, 1, __ATOMIC_RELEASE);
+					pthread_cond_signal(&nv->cv);
 					nv->step_cnt = 0;
 				}
 			}
@@ -3575,7 +3752,10 @@ void nv3d_vblank_hint(nv3d_ctx *nv, int64_t t_swap_ns, int64_t slot_k)
 			nv->t_ref_us = ts;
 			nv->k_ref = base_k;
 			if (!vrr_master) nv->last_drawn_k = base_k;
-			nv->reacquire_req = 1;
+			nv->reacq_disp_us = 0.0;
+			nv->reacq_req_us = now_us();
+			__atomic_store_n(&nv->reacquire_req, 1, __ATOMIC_RELEASE);
+			pthread_cond_signal(&nv->cv);
 			nv->step_cnt = 0;
 		}
 	}
@@ -3769,8 +3949,8 @@ void nv3d_close(nv3d_ctx *nv)
 	free(nv->dav2_out_depth);
 	if (nv->thr_started) {
 		pthread_mutex_lock(&nv->mtx);
-		nv->die = 1;
-		nv->want_enabled = 0;
+		__atomic_store_n(&nv->die, 1, __ATOMIC_RELEASE);
+		__atomic_store_n(&nv->want_enabled, 0, __ATOMIC_RELEASE);
 		pthread_cond_signal(&nv->cv);
 		pthread_mutex_unlock(&nv->mtx);
 		pthread_join(nv->thr, NULL);

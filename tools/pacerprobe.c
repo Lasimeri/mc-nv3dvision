@@ -192,9 +192,16 @@ int main(int argc, char **argv)
 	int64_t t_start = mono_ns();
 	int64_t t_end = t_start + (int64_t)(secs * 1e9);
 	int64_t step = (int64_t)(reacq_ms * 1e6);
+	int max_reacq = (int)(secs * 1000.0 / reacq_ms) + 16;
+	int64_t *reacq_t = calloc((size_t)(max_reacq > 1 ? max_reacq : 1), sizeof *reacq_t);
+	if (!reacq_t) {
+		fprintf(stderr, "pacerprobe: out of memory\n");
+		return 2;
+	}
 	int n_reacq = 0;
 	for (int64_t t = t_start + step; t < t_end; t += step) {
 		sleep_until(t);
+		if (n_reacq < max_reacq) reacq_t[n_reacq] = mono_ns();
 		api.reacquire(nv);
 		n_reacq++;
 	}
@@ -244,14 +251,29 @@ int main(int argc, char **argv)
 		printf("sync packets: %d (cannot decide the rate: fewer than 2)\n", n_sync);
 	}
 
-	/* For every timing-block write after the first: gap to the next sync packet, and the eye
-	 * byte that packet carries against the one predicted from the last two packets before it. */
+	/* For every timing-block write after the first:
+	 *   - wake latency from matching reacquire() call to write call (must be <= 1.5 ms)
+	 *   - packet A latency from write return to next sync packet (must be <= 1 period + 1.0 ms)
+	 *   - packet B spacing A->B (must be 1 period +/- 0.5 ms)
+	 *   - grid return spacing B->C (must be >= 2 periods - 0.5 ms when decimated) */
 	int n_gap = 0, in_win = 0, out_win = 0, no_next = 0, eye_chg = 0, eye_undecided = 0, seen_tim = 0;
+	int n_wake = 0, wake_fail = 0, pkta_fail = 0, pktb_fail = 0, ret_fail = 0;
+	int64_t *wake_ns = calloc((size_t)(n_tim > 0 ? n_tim : 1), sizeof *wake_ns);
+	int64_t *ab_ns = calloc((size_t)(n_tim > 0 ? n_tim : 1), sizeof *ab_ns);
+	int64_t *bc_ns = calloc((size_t)(n_tim > 0 ? n_tim : 1), sizeof *bc_ns);
+	int n_ab = 0, n_bc = 0;
+	if (!wake_ns || !ab_ns || !bc_ns) {
+		fprintf(stderr, "pacerprobe: out of memory\n");
+		return 2;
+	}
 	int last_eye = -1, prev_eye = -1;
-	/* last_wr: 0 no register write seen yet, 1 the full timing block, 2 any other register write
-	 * (endpoint 2, command byte bit 0 set). x_stale counts sync packets sent in state 2. */
 	int last_wr = 0, x_stale = 0;
+	int64_t disp_p_ns = (int64_t)(1e9 / disp_hz);
 	int64_t win_ns = n_iv > 0 ? iv[n_iv / 2] + iv[n_iv / 2] / 2 : 0;
+	int64_t pkta_lim_ns = disp_p_ns + 1000000LL;
+	int64_t tol_ns = 500000LL;
+	int decimated = (n_iv > 0 && (double)iv[n_iv / 2] > 1.5 * (double)disp_p_ns);
+	int reacq_idx = 0;
 	for (int i = 0; i < n; i++) {
 		if (is_sync(&g_usb[i])) {
 			prev_eye = last_eye;
@@ -263,6 +285,13 @@ int main(int argc, char **argv)
 			last_wr = is_timing(&g_usb[i]) ? 1 : 2;
 		if (!is_timing(&g_usb[i])) continue;
 		if (seen_tim++ == 0) continue;
+		while (reacq_idx + 1 < n_reacq && reacq_t[reacq_idx + 1] <= g_usb[i].t_call_ns) reacq_idx++;
+		if (reacq_idx < n_reacq && reacq_t[reacq_idx] <= g_usb[i].t_call_ns) {
+			int64_t w = g_usb[i].t_call_ns - reacq_t[reacq_idx];
+			wake_ns[n_wake++] = w;
+			if (w > 1500000LL) wake_fail++;
+			reacq_idx++;
+		}
 		int j = i + 1;
 		while (j < n && !is_sync(&g_usb[j])) j++;
 		if (j >= n) {
@@ -272,19 +301,52 @@ int main(int argc, char **argv)
 		int64_t g = g_usb[j].t_call_ns - g_usb[i].t_ret_ns;
 		gap[n_gap++] = g;
 		if (win_ns > 0 && g <= win_ns) in_win++; else out_win++;
+		if (g > pkta_lim_ns) pkta_fail++;
 		if (last_eye < 0 || prev_eye < 0) {
 			eye_undecided++;
 		} else {
 			int expect = (prev_eye != last_eye) ? prev_eye : last_eye;
 			eye_chg += g_usb[j].data[1] != expect;
 		}
+		/* Find packet B and packet C (first steady grid packet after the 2-packet burst) */
+		int k = j + 1;
+		while (k < n && !is_sync(&g_usb[k])) k++;
+		if (k < n) {
+			int64_t ab = g_usb[k].t_call_ns - g_usb[j].t_call_ns;
+			ab_ns[n_ab++] = ab;
+			if (ab < disp_p_ns - tol_ns || ab > disp_p_ns + tol_ns) pktb_fail++;
+			int m = k + 1;
+			while (m < n && !is_sync(&g_usb[m])) m++;
+			if (m < n) {
+				int64_t bc = g_usb[m].t_call_ns - g_usb[k].t_call_ns;
+				bc_ns[n_bc++] = bc;
+				if (decimated && bc < 2 * disp_p_ns - tol_ns) ret_fail++;
+			}
+		}
 	}
 	printf("timing-block writes: %d (non-initial %d)\n", n_tim, n_tim > 0 ? n_tim - 1 : 0);
+	if (n_wake > 0) {
+		qsort(wake_ns, (size_t)n_wake, sizeof *wake_ns, cmp_i64);
+		printf("reacquire() to write: min %.1f us, median %.1f us, max %.1f us (limit 1500.0 us, over: %d)\n",
+		       (double)wake_ns[0] / 1e3, (double)wake_ns[n_wake / 2] / 1e3, (double)wake_ns[n_wake - 1] / 1e3, wake_fail);
+	}
 	if (n_gap > 0) {
 		qsort(gap, (size_t)n_gap, sizeof *gap, cmp_i64);
-		printf("write to next sync: min %.1f us, median %.1f us, max %.1f us; within 1.5 sync intervals (%.1f us): %d, beyond: %d\n",
+		printf("write to pkt A: min %.1f us, median %.1f us, max %.1f us (limit %.1f us, over: %d; within 1.5 sync: %d, beyond: %d)\n",
 		       (double)gap[0] / 1e3, (double)gap[n_gap / 2] / 1e3, (double)gap[n_gap - 1] / 1e3,
-		       (double)win_ns / 1e3, in_win, out_win);
+		       (double)pkta_lim_ns / 1e3, pkta_fail, in_win, out_win);
+	}
+	if (n_ab > 0) {
+		qsort(ab_ns, (size_t)n_ab, sizeof *ab_ns, cmp_i64);
+		printf("pkt A to pkt B: min %.1f us, median %.1f us, max %.1f us (target %.1f +/- 500 us, out: %d)\n",
+		       (double)ab_ns[0] / 1e3, (double)ab_ns[n_ab / 2] / 1e3, (double)ab_ns[n_ab - 1] / 1e3,
+		       (double)disp_p_ns / 1e3, pktb_fail);
+	}
+	if (n_bc > 0) {
+		qsort(bc_ns, (size_t)n_bc, sizeof *bc_ns, cmp_i64);
+		printf("pkt B to grid C: min %.1f us, median %.1f us, max %.1f us (min >= %.1f us, under: %d)\n",
+		       (double)bc_ns[0] / 1e3, (double)bc_ns[n_bc / 2] / 1e3, (double)bc_ns[n_bc - 1] / 1e3,
+		       (double)(2 * disp_p_ns - tol_ns) / 1e3, ret_fail);
 	}
 	printf("sync packets sent while the last register write was not the full timing block: %d\n", x_stale);
 	printf("eye byte of first sync after a write vs the preceding pattern: %d changes, %d undecided\n",
@@ -301,6 +363,22 @@ int main(int argc, char **argv)
 	if (out_win || no_next) {
 		printf("FAIL: %d of %d non-initial writes with no sync packet within 1.5 sync intervals, %d without a following sync\n",
 		       out_win, nonint, no_next);
+		return 1;
+	}
+	if (wake_fail) {
+		printf("FAIL: %d of %d reacquires woke the pacer after > 1.5 ms\n", wake_fail, n_wake);
+		return 1;
+	}
+	if (pkta_fail) {
+		printf("FAIL: %d of %d burst packet A arrivals exceeded 1 period + 1.0 ms\n", pkta_fail, n_gap);
+		return 1;
+	}
+	if (pktb_fail) {
+		printf("FAIL: %d of %d burst packet B spacings missed 1 period (+/- 0.5 ms)\n", pktb_fail, n_ab);
+		return 1;
+	}
+	if (ret_fail) {
+		printf("FAIL: %d of %d grid returns fell under 2 periods after packet B (FX2LP period-adapt risk)\n", ret_fail, n_bc);
 		return 1;
 	}
 	if (x_stale) {

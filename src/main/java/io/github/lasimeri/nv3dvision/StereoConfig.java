@@ -9,7 +9,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Persistent configuration for NVIDIA 3D Vision 2 (P854 + P1431) in Minecraft 26.3 (v4.7.1).
+ * Persistent configuration for NVIDIA 3D Vision 2 (P854 + P1431) in Minecraft 26.3 (v4.7.2).
  * Since v4.7.0 the display is the master clock: vrrSyncHz = 0 presents one frame per compositor
  * cycle at the panel's own rate and phase is counted from the measured display instant of the
  * eye's frame. A vrrSyncHz of 30..180 paces commits on the CPU clock instead; the compositor then
