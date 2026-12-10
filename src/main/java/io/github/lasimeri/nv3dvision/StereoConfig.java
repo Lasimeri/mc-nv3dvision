@@ -9,11 +9,13 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Persistent configuration for NVIDIA 3D Vision 2 (P854 + P1431) in Minecraft 26.3 (v4.7.0).
+ * Persistent configuration for NVIDIA 3D Vision 2 (P854 + P1431) in Minecraft 26.3 (v4.7.1).
  * Since v4.7.0 the display is the master clock: vrrSyncHz = 0 presents one frame per compositor
  * cycle at the panel's own rate and phase is counted from the measured display instant of the
  * eye's frame. A vrrSyncHz of 30..180 paces commits on the CPU clock instead; the compositor then
  * decides when each one is displayed (measured on KWin 6.8.3: 0.7 to 8.0 ms later, varying).
+ * The default target is the 144 Hz mode: 72 Hz per eye, a sync packet every 3rd refresh (48 Hz)
+ * and 24 FPS gameplay, one game frame per 3 stereo pairs (schemaVersion 17).
  * The remaining lines describe the settings as first introduced:
  * Combines:
  *   - Default swapped eye polarity (swapEyes=true, R/L), 90.00 Hz VRR Alt Col-Shut1px
@@ -29,9 +31,9 @@ public final class StereoConfig {
     private static final Logger LOG = LoggerFactory.getLogger("nv3dvision");
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
 
-    public int schemaVersion = 16;
+    public int schemaVersion = 17;
     public boolean enabled = true;
-    public double targetGameFps = 30.0;              /* 2:1 against the per-eye rate of a 120 Hz class mode */
+    public double targetGameFps = 24.0;              /* 143.99 Hz mode: 72 Hz/eye pairs / 24 FPS = exact 3:1 (6 refreshes per game frame) */
     public int seqMode = NativeEmitter.SEQ_ALT;
     public double emitOverrideHz = 0.0;              /* 0 = VRR-PLL crystal-immune sync (48.00 Hz USB on 96.00 Hz IR) */
     public double vrrSyncHz = 0.0;                   /* 0 = display-locked (one frame per compositor cycle); 30..180 = CPU-paced */
@@ -78,7 +80,7 @@ public final class StereoConfig {
 
     public void clamp() {
         if (targetGameFps < 10.0 || targetGameFps > 120.0 || !Double.isFinite(targetGameFps)) {
-            targetGameFps = 30.0;
+            targetGameFps = 24.0;
         }
         if (seqMode < NativeEmitter.SEQ_HOLD2 || seqMode > NativeEmitter.SEQ_AUTO) {
             seqMode = NativeEmitter.SEQ_AUTO;
@@ -228,6 +230,16 @@ public final class StereoConfig {
                         cfg.targetGameFps = 30.0;
                         cfg.phaseUs += 600.0;
                         cfg.schemaVersion = 16;
+                        migrated = true;
+                    }
+                    if (cfg.schemaVersion < 17) {
+                        /* One frame per compositor cycle on a 143.99 Hz mode gives 72 Hz per eye,
+                         * and 24 FPS is an exact 3:1 of it. That cadence exists only display-locked: a
+                         * CPU-paced rate (96 Hz was the schema 15 default) beats 2:3 against a 144 Hz
+                         * panel, so the pacer goes off. Every other field stays as the user has it. */
+                        cfg.targetGameFps = 24.0;
+                        cfg.vrrSyncHz = 0.0;
+                        cfg.schemaVersion = 17;
                         migrated = true;
                     }
                     cfg.clamp();

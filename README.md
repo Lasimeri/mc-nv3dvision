@@ -23,21 +23,22 @@ Under variable refresh KWin flips as soon as its own composite pass finishes, so
 1. **Thread 1 (Minecraft Render Thread, surfaceless `EGL_NO_SURFACE`):**
    - Renders Left and Right eyes from a frozen cyclopean camera pose using reversed-Z-invariant asymmetric off-axis frustum shear (`m20`).
    - Implements NVIDIA 3D Vision Developer Guide geometry rules (`GDC 2011` `<= 6.5%` Real Eye Separation cap, `NVISION08` eye-space affine first-person hand stereo, `BPG-05394` EMA-smoothed Laser-Sight 3D crosshair).
-   - Publishes `(texL, texR)` into a triple-buffered RenderPearl GL texture ring with a non-blocking `GLsync` fence, then waits for the presenter's Left-eye boundary (30 FPS on a 120 Hz class mode).
+   - Publishes `(texL, texR)` into a triple-buffered RenderPearl GL texture ring with a non-blocking `GLsync` fence, then waits for the presenter's Left-eye boundary (24 FPS on the 143.99 Hz mode: 3 stereo pairs per game frame).
 2. **Thread 2 (Native C `nv3d_present_thread`, `SCHED_RR` prio 15, owns Minecraft's `EGLSurface`):**
    - Presents one frame per compositor cycle with strictly alternating eyes and requests `wp_presentation` feedback for each commit.
    - Feeds every display instant to the display PLL (`nv3d_display_hint`). Slots count commits, so slot parity is content parity; a late flip, a missed vblank or a discarded commit re-anchors the PLL on the measured instant.
    - Renders `Col-Shut1px`, `Col-Shut2px`, `Full-Shut` or `Full-SBS` with optional linear-RGB crosstalk cancellation and a native-resolution `L / R` calibration card.
 3. **Thread 3 (Native C `nv3d_pacer`, `SCHED_RR` prio 20, `libusb-1.0`):**
    - Sends the `0xAA` sync packets on the display PLL's timeline, decimated to 30..60 Hz so the FX2LP Timer 2 free-runs at `Z` and each packet is a phase nudge.
-   - The firmware clamps those nudges to 5.33 us after 64 packets. Every confirmed step of the display timeline therefore rewrites the timing block (unclamped acquisition, commanded eye applied); the measured long-baseline display period trims `Z`.
+   - The firmware (read from its disassembly, `tools/fx2dis.c`) applies the first 66 packets after a timing-block write unclamped and clamps every later nudge to 64 ticks (5.33 us). With one packet every 2nd or 3rd period it never adapts its own period, so a `Z` error above 256 ppm (at 48 packets/s) makes the shutters slide. Every confirmed step of the display timeline therefore rewrites the timing block (unclamped acquisition, commanded eye forced), and `Z` follows the display period measured from clean runs of frames, never an integral of phase errors (v4.7.0 used one: late flips dragged it up to 1,227 ppm off).
 
 Without a Wayland surface or `wp_presentation` the driver falls back to the swap-time PLL of earlier versions and the HUD shows `[!NO-DISPLAY-FEEDBACK]`.
 
-## Default Configuration (`v4.7.0+mc26.3`, `schemaVersion = 16`)
+## Default Configuration (`v4.7.1+mc26.3`, `schemaVersion = 17`)
 
-- **Presentation:** display-locked (`vrrSyncHz = 0`), one frame per compositor cycle at the mode's own rate. On a 119.88 Hz mode: 59.94 Hz per eye, `0xAA` sync at 59.94 Hz.
-- **Game frame-rate:** `targetGameFps = 30.0`, two display pairs per game frame. On a 143.99 Hz mode, `/stereo3d fps 24` or `36` gives an exact 3:1 or 2:1.
+- **Presentation:** display-locked (`vrrSyncHz = 0`), one frame per compositor cycle at the mode's own rate. The default target is the 3840x2160@143.99 mode: 72 Hz per eye, `0xAA` sync packet every 3rd refresh = 48 Hz.
+- **Game frame-rate:** `targetGameFps = 24.0`, 3 stereo pairs (6 refreshes) per game frame. On a 120 Hz class mode the same build gives 60 Hz per eye, sync at 60 Hz, and `/stereo3d fps 30` restores an exact 2:1.
+- **Refresh rate:** the mod follows whatever mode the display is in and does not set it. Select the mode in the desktop's display settings (for KDE: `kscreen-doctor output.<NAME>.mode.<ID>`).
 - **Eye polarity:** `swapEyes = true` by default (`F7` toggles).
 - **Optical mode:** `Col-Shut1px` (`colMode = 0`), `xtalk = 0%`, `phaseUs = 5600`, `shutterUs = 1200`. The phase is the start of the lens window after the display instant of that eye's frame; tune it by eye with `;` / `'` and the `F9` calibration card.
 - **Stereo camera:** `ipdBlocks = 0.16`, `convergenceBlocks = 2.0`, `handStereo = true`, `crosshair3d = true`.
@@ -64,7 +65,7 @@ Requirements:
 
 ```bash
 ./build.sh
-cp dist/nv3dvision-4.7.0+mc26.3.jar ~/.minecraft/mods/
+cp dist/nv3dvision-4.7.1+mc26.3.jar ~/.minecraft/mods/
 ```
 
 Environment overrides supported by `build.sh`: `JDK`, `MC_DIR`, `MC_JAR`, `FAPI_JAR`, `NVST_FW`.
@@ -75,7 +76,9 @@ Environment overrides supported by `build.sh`: `JDK`, `MC_DIR`, `MC_JAR`, `FAPI_
 |---|---|
 | `tools/swapprobe.c` | Loads any build of `libnv3d_mc.so` unmodified, plays the game's part under a calibrated GPU load, and records every commit, its eye, its display instant (`wp_presentation`) and every USB packet. |
 | `tools/swapscope.c` | Analyzes those traces in five verdicts: commit timeline, USB timeline, a model of the documented firmware against the commits, the display timeline with on-screen time per eye and that model against the measured display instants, and an event list that attributes every hitch and every timing-block write. |
-| `tools/dplltest.c` | Drives the shipped display PLL with synthetic display timelines (steady, noisy, missed vblank, late flip, discarded commit, mode change, CPU-paced scatter) and reads its step-event log; 31 checks. |
+| `tools/dplltest.c` | Drives the shipped display PLL with synthetic display timelines (steady, noisy, missed vblank, late flip, discarded commit, mode change, CPU-paced scatter, 30,000 frames of game load with late flips) and reads its step-event log; 35 checks. |
+| `tools/pacerprobe.c` | Without a window, drives the real emitter through `libnv3d_mc.so` with periodic reacquisitions and decides whether the sync stream continues after every timing-block write and whether the full timing block is always the last register write (the firmware corrects its stored `X` on every register write); reports the sync packet rate. |
+| `tools/fx2dis.c` | 8051 disassembler for the FX2 load-record format, for your own copy of `nvstusb.fw`: descent from the reset, interrupt and autovector entries, with self-checks. The statements about the firmware in this file come from reading its output; neither the firmware nor a listing is distributed. |
 | `tools/vblankscope.c` | Lists each output's mode and VRR properties from the kernel; samples the CRTC scanout sequence where the driver exposes it (`nvidia-drm` does not). |
 
 ```bash
@@ -117,7 +120,7 @@ Two environment switches exist for diagnosis: `NV3D_NO_FEEDBACK=1` makes the dri
 - `/stereo3d xtalk <0..18>` : linear-RGB crosstalk cancellation percentage
 - `/stereo3d sep <0.5..6.5>` : infinity eye separation (% of screen width)
 - `/stereo3d ipd <0.01..0.60>` / `/stereo3d conv <0.75..64>` : camera IPD and convergence plane
-- `/stereo3d fps <10..120>` : stereo game FPS (default `30.00`)
+- `/stereo3d fps <10..120>` : stereo game FPS (default `24.00`)
 - `/stereo3d phase <0..35000>` / `/stereo3d shutter <250..16000>` : IR timing in microseconds
 - `/stereo3d preset <g70nc90 | g70nc120 | g70nc144>` : Odyssey G70NC presets
 - `/stereo3d cal` / `hud` / `crosshair` / `hand` / `reconnect` / `on` / `off` / `toggle`

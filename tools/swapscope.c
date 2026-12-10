@@ -12,12 +12,12 @@
  *   B. USB (measured): 0xAA sync packets, timing-block writes (each one resets the firmware
  *      to unclamped acquisition), packet timeline slide, transfer latency.
  *
- *   C. SHUTTER vs COMMIT (MODEL, not measured): the FX2 firmware as documented by the
- *      nv3d-vision-restoration disassembly notes (EMITTER.md): Timer 2 free-runs at Z and
+ *   C. SHUTTER vs COMMIT (MODEL, not measured): the FX2 firmware as read from our own
+ *      disassembly of nvstusb.fw (tools/fx2dis.c): Timer 2 free-runs at Z and
  *      toggles the eye at every boundary; a 0xAA packet moves the boundary toward
- *      (arrival + bound) without limit during the first 64 packets after a timing write and
+ *      (arrival + bound) without limit during the first 66 packets after a timing write and
  *      by at most 64 ticks of 12 MHz (5.333 us) afterwards; the commanded eye is applied
- *      during those 64 packets and otherwise only after 20 consecutive mismatches. No
+ *      during those 66 packets and otherwise only after 20 net mismatches. No
  *      period adaptation is modelled (packets arrive every second period).
  *
  *   D. DISPLAY (measured by the compositor, wp_presentation): the instant each commit
@@ -507,7 +507,7 @@ int main(int argc, char **argv)
 				running = 1;
 			} else {
 				double err = wrap_half((bnext - t) - bound, Z);
-				if (acq < 64) {
+				if (acq < 66) {
 					bnext -= err;
 					en = cmd_eye;
 					mism = 0;

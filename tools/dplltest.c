@@ -8,11 +8,14 @@
  *   jitter       the same with 40 us of timestamp noise
  *   missed       one missed vblank: every later frame lands one whole period later
  *   stretch      a late flip under variable refresh: every later frame lands 3000 us later,
- *                then a small 400 us one that must be tracked without a step
+ *                then a small 300 us one (below the 400 us step threshold) tracked without a step
  *   discarded    a commit the compositor never showed: its successor takes its place
  *   modechange   the panel switches from 119.944 Hz to 143.990 Hz without notice
  *   paced        CPU-paced 96 Hz commits scattered by +/-1.2 ms: no false steps, then one
  *                real 5000 us move
+ *   gameload     143.99 Hz mode, true period 6944.60 us, +/-40 us noise, late flips every 150 to
+ *                350 frames plus small lateness on 2% of frames: the period written to the
+ *                emitter stays within 0.35 us of the truth
  *
  * The invariant checked after each event: predict(k) = t_ref + (k - k_ref) * period matches
  * the true display instant of the frame committed for slot k. Because slots count commits and
@@ -36,6 +39,7 @@ typedef struct {
 	void (*hint)(void *, double, int64_t, double, double);
 	void (*state)(void *, double *);
 	int (*steps)(void *, double *, int);
+	int (*configure)(void *, double, int, double, double, double);
 } api;
 
 static api A;
@@ -230,6 +234,63 @@ static void scenario_paced(void)
 	A.close(nv);
 }
 
+static int cmp_dbl(const void *a, const void *b)
+{
+	double x = *(const double *)a, y = *(const double *)b;
+	return (x > y) - (x < y);
+}
+
+/* Game load at the native rate under variable refresh: one frame per compositor cycle, a late
+ * flip every 150 to 350 frames (200 to 5000 us) and on 2% of frames an extra 50 to 150 us, each
+ * shifting every later frame. The period the emitter's Z is written from must stay the panel's
+ * true period through all of it. */
+static void scenario_gameload(void)
+{
+	void *nv = A.open(NULL);
+	A.configure(nv, 143.99, 2, 0.0, 5600.0, 1000.0);
+	const double p = 6944.60;
+	enum { N = 30000, SETTLE = 3000 };
+	static double perr[N];
+	int np = 0, injected = 0;
+	int64_t next_late = 150 + (int64_t)(201.0 * rnd01());
+	int64_t last_shift = -1000;
+	double shift = 0.0, worst_crys = 0.0, worst_pll = 0.0;
+	for (int64_t k = 0; k < N; k++) {
+		int late = 0;
+		if (k == next_late) {
+			double d = 200.0 + 4800.0 * rnd01();
+			shift += d;
+			if (d >= 550.0) injected++;
+			next_late = k + 150 + (int64_t)(201.0 * rnd01());
+			late = 1;
+		}
+		if (rnd01() < 0.02) {
+			shift += 50.0 + 100.0 * rnd01();
+			late = 1;
+		}
+		if (late) last_shift = k;
+		double e = fabs(feed(nv, 0.0, k, T0 + (double)k * p + shift + 40.0 * gauss()));
+		double st[8];
+		A.state(nv, st);
+		if (k >= SETTLE) {
+			if (fabs(st[4] - p) > worst_crys) worst_crys = fabs(st[4] - p);
+			if (fabs(st[2] - p) > worst_pll) worst_pll = fabs(st[2] - p);
+		}
+		if (k - last_shift > 40) perr[np++] = e;
+	}
+	qsort(perr, (size_t)np, sizeof perr[0], cmp_dbl);
+	double p95 = np > 0 ? perr[(size_t)(0.95 * (double)(np - 1))] : 1e9;
+	double n_steps = steps(nv);
+	check("gameload", "published (crystal) period after frame 3000, worst (us)", worst_crys < 0.35, worst_crys, 0.35);
+	check("gameload", "PLL period after frame 3000, worst (us)", worst_pll < 0.35, worst_pll, 0.35);
+	char what[96];
+	snprintf(what, sizeof what, "confirmed steps vs %d injected shifts >= 550 us", injected);
+	check("gameload", what, fabs(n_steps - (double)injected) <= 0.10 * (double)injected, n_steps, (double)injected);
+	snprintf(what, sizeof what, "prediction error p95, %d frames clear of shifts (us)", np);
+	check("gameload", what, p95 < 120.0, p95, 120.0);
+	A.close(nv);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc < 2) {
@@ -251,8 +312,9 @@ int main(int argc, char **argv)
 		return 2;
 	}
 	A.steps = (int (*)(void *, double *, int))dlsym(dl, "nv3d_display_steps");
-	if (!A.steps) {
-		fprintf(stderr, "dplltest: %s lacks the event log export nv3d_display_steps\n", argv[1]);
+	A.configure = (int (*)(void *, double, int, double, double, double))dlsym(dl, "nv3d_configure");
+	if (!A.steps || !A.configure) {
+		fprintf(stderr, "dplltest: %s lacks nv3d_display_steps or nv3d_configure\n", argv[1]);
 		return 2;
 	}
 	printf("== dplltest %s (real period %.4f us against a nominal 120 Hz)\n", argv[1], P_REAL);
@@ -260,10 +322,11 @@ int main(int argc, char **argv)
 	scenario_rigid(40.0, "jitter");
 	scenario_shift(P_REAL, 1, "missed", "missed vblank");
 	scenario_shift(3000.0, 1, "stretch", "3000 us late flip");
-	scenario_shift(400.0, 0, "stretch", "400 us late flip");
+	scenario_shift(300.0, 0, "stretch", "300 us late flip");
 	scenario_discarded();
 	scenario_modechange();
 	scenario_paced();
+	scenario_gameload();
 	printf("== %s: %d failed check%s\n", g_fail ? "FAIL" : "PASS", g_fail, g_fail == 1 ? "" : "s");
 	return g_fail ? 1 : 0;
 }

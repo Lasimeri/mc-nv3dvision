@@ -1,4 +1,4 @@
-/* nv3d_mc.c (v4.7.0): 3-thread decoupled EGL presenter + Col-Shut1px GLSL 330 Core + libusb-1.0
+/* nv3d_mc.c (v4.7.1): 3-thread decoupled EGL presenter + Col-Shut1px GLSL 330 Core + libusb-1.0
  * + JNI driver for Minecraft 26.3 NVIDIA 3D Vision 2 (P854 0955:7003->0955:0007 + P1431).
  *
  * The master clock is the DISPLAY, observed, never assumed. Every commit carries a
@@ -24,8 +24,8 @@
  * Thread 3 (nv3d_pacer, SCHED_RR prio 20):
  *   Sends the 0xAA sync packets on the display PLL's timeline, decimated to 30..60 Hz so the
  *   FX2LP Timer 2 free-runs at Z (no period adaptation) and each packet is a phase nudge. The
- *   firmware clamps those nudges to 5.33 us after 64 packets, so every confirmed step of the
- *   display timeline rewrites the timing block (routine 0x140D: unclamped acquisition, commanded
+ *   firmware clamps those nudges to 5.33 us after 66 packets, so every confirmed step of the
+ *   display timeline rewrites the timing block (unclamped acquisition, commanded
  *   eye applied) instead of leaving the firmware to slew for seconds.
  */
 #define _GNU_SOURCE
@@ -981,19 +981,42 @@ static const double PLL_ALPHA      = 0.03;
 static const double PLL_BETA       = 0.00022;
 static const double PLL_OUTLIER_US = 2200.0;
 
-/* Display PLL (input: wp_presentation instants, kernel flip timestamps with tens of us of
- * jitter at the native rate, so the phase gain can be 2.7x the swap-time loop's). A deviation
- * above the step threshold that repeats on consecutive frames is a real move of the display
- * timeline (a late flip under variable refresh shifts every later flip; a missed vblank shifts
- * them by a whole period): the PLL re-anchors on the measured instant and the emitter
- * reacquires. One frame per compositor cycle: threshold 0.2 period, 2 frames. CPU-paced
- * commits scatter by milliseconds around their grid, so that mode keeps 2200 us and 4 frames. */
+/* Display PLL (input: wp_presentation instants, kernel flip timestamps with about +/-40 us of
+ * noise at the native rate, so the phase gain can be 2.7x the swap-time loop's). At the native
+ * rate the period is not tracked by an integral term: under variable refresh every late flip
+ * shifts all later flips (deviations are only positive), which drags an integrator up to
+ * 1227 ppm off the true period (measured in game, 93 s, 16 steps). The period is the mode's
+ * minimum frame time, measured from clean runs only (DPER_*), and the loop corrects phase only.
+ * A deviation above the step threshold that repeats on consecutive frames is a real move of
+ * the timeline: the PLL re-anchors on the measured instant and the emitter reacquires.
+ * Native: 400 us, two frames whose deviations agree within 150 us. The firmware slews phase at
+ * most 5.33 us per sync packet (about 256 us/s), so a shift above 400 us would take it more
+ * than about 1.5 s; a reacquire is faster. CPU-paced commits scatter by milliseconds around
+ * their grid, so that mode keeps 2200 us, 400 us agreement and 4 frames. */
 static const double DPLL_ALPHA           = 0.08;
-static const double DPLL_BETA            = 0.0016;   /* alpha^2 / 4: critically damped */
-static const double DPLL_STEP_FRAC       = 0.20;
+static const double DPLL_STEP_NATIVE_US  = 400.0;
+static const double DPLL_MATCH_NATIVE_US = 150.0;
+static const double DPLL_MATCH_PACED_US  = 400.0;
 static const int    DPLL_CONFIRM_NATIVE  = 2;
 static const int    DPLL_CONFIRM_PACED   = 4;
-static const double DPLL_STEP_MATCH_US   = 400.0;
+
+/* Native period estimator. The period is the mode's minimum frame time, and only frames that
+ * are not late show it; instants carry about +/-40 us of noise.
+ * - A clean run is consecutive slots whose interval is within 150 us of the reference (the
+ *   estimate, else the nominal period); any other frame closes it, as do 63 intervals.
+ * - Lateness that passes that test (tens of us, under the noise of one interval) still shifts
+ *   every later frame. When a run closes, it is cut at its most likely level step (least squares
+ *   with a common slope and one step, against no step) while the F ratio exceeds 12, recursively:
+ *   a 50 us step in the middle of 64 frames scores about 25. A false cut only shortens a piece.
+ * - A piece of at least 24 intervals yields its least-squares slope (noise 12 sigma^2 / n^3)
+ *   weighted by its information sum (x - mean)^2.
+ * - The estimate is the weighted lower median of the last 255 samples: a step left inside a
+ *   piece only biases its sample upward, and the median discards the minority it leaves. */
+static const double DPER_CLEAN_US = 150.0;
+static const double DPER_SPLIT_F  = 12.0;
+enum { DPER_MIN_N = 24, DPER_RING = 64, DPER_MAX_N = DPER_RING - 1, DPER_KEEP = 255 };
+/* crystal_n published with an estimate: passes the pacer's validity test (>= 180). */
+static const uint64_t DPER_VALID_N = 256u;
 
 /* ---- wp_presentation (stable presentation-time protocol), declared by hand so the build
  *      needs libwayland-client only (no wayland-protocols, no wayland-scanner) ---- */
@@ -1135,6 +1158,18 @@ typedef struct nv3d_ctx {
 	double last_z_trim_us;
 	int step_cnt;
 	double step_err_us;
+
+	/* Native-rate display period estimator (mtx, nv3d_period_*): clean runs of presented frames,
+	 * weighted median of the last DPER_KEEP piece slopes. Cleared only on a new feedback epoch. */
+	int64_t per_k0, per_kl;      /* first and last slot of the open clean run */
+	double per_tl;               /* display instant of per_kl */
+	double per_ref;              /* reference period of the open run */
+	double per_rt[DPER_RING];    /* instants of the open run, indexed by slot & (DPER_RING - 1) */
+	int per_open;                /* a run is open */
+	int per_cnt, per_head;       /* stored samples, ring write index */
+	double per_s[DPER_KEEP], per_w[DPER_KEEP]; /* piece slopes (us) and their weights */
+	double per_est;              /* weighted median of the stored samples, valid when per_cnt > 0 */
+	int fb_native;               /* display feedback drives the PLL at the native rate */
 
 	int64_t ov_k;
 	double ov_t0_us;
@@ -1545,6 +1580,24 @@ static void sleep_until_us(double target_us, double reserve_us)
 	}
 }
 
+/* A timing-block write succeeded (caller does not hold mtx): record the emitter state it set.
+ * retimed: a reacquire, Z trim or hz jump, counted in reacquires. */
+static void nv3d_pacer_cfg_done(nv3d_ctx *nv, int seq, int pdiv, int z_trim, int retimed, int mode_changed)
+{
+	pthread_mutex_lock(&nv->mtx);
+	nv->hw_initialized = 1;
+	nv->hw_enabled = 1;
+	nv->hw_seq = seq;
+	nv->hw_poll_div = pdiv;
+	if (z_trim) nv->last_z_trim_us = now_us();
+	if (retimed) nv->reacquires++;
+	if (mode_changed) {
+		nv->ov_k = 0;
+		nv->ov_t0_us = now_us();
+	}
+	pthread_mutex_unlock(&nv->mtx);
+}
+
 static void *nv3d_pacer(void *arg)
 {
 	nv3d_ctx *nv = (nv3d_ctx *)arg;
@@ -1635,8 +1688,15 @@ static void *nv3d_pacer(void *arg)
 		int in_spec = (eff_emit_hz >= NV_P1431_MIN_HZ);
 
 		int mode_changed = (seq != prev_seq) || (fabs(ov_hz - prev_ov) > 0.05) || (prev_pdiv > 0 && pdiv != prev_pdiv);
-		double z_tol = (pdiv > 1) ? 0.010 : 0.015;
-		double z_cooldown = (vrr_hz_lock >= 30.0) ? 30e6 : 12e6;
+		/* With one sync packet every 2nd or 3rd period the firmware never adapts its period: it
+		 * runs at exactly Z and absorbs a Z error only through the phase nudges, at most 64 ticks
+		 * (5.33 us) per packet, which is 256 ppm at 48 packets/s. Z follows the native-rate
+		 * estimate when it is more than 60 ppm off (above twice the estimator's worst error of
+		 * 27.5 ppm, so its noise alone rewrites nothing; under a quarter of the 256 ppm), at
+		 * most once per 3 s. Every rewrite restarts the firmware's acquisition. */
+		int fb_native = nv->fb_ok && nv->fb_native;
+		double z_tol = fb_native ? 60e-6 * nv->hw_emit_hz : ((pdiv > 1) ? 0.010 : 0.015);
+		double z_cooldown = fb_native ? 3e6 : ((vrr_hz_lock >= 30.0) ? 30e6 : 12e6);
 		int z_trim = !use_override && nv->hw_initialized && (nv->crystal_n >= crys_min_n) &&
 		             (fabs(crys_emit_hz - nv->hw_emit_hz) > z_tol) &&
 		             ((t_now - nv->last_z_trim_us) > z_cooldown);
@@ -1650,20 +1710,14 @@ static void *nv3d_pacer(void *arg)
 		nv->p1431_in_spec = in_spec;
 		pthread_mutex_unlock(&nv->mtx);
 
+		/* The firmware's timing-block routine sets its period to Z and restarts acquisition (the
+		 * next 66 sync packets are applied unclamped and the commanded eye is forced) without
+		 * touching Timer 2, so the write needs no placement against the next sync packet. It
+		 * also corrects the stored X in place on every register write, so the full block, which
+		 * carries X, is always the last write. */
 		if (need_cfg) {
 			if (hw_apply_timing(nv, eff_emit_hz, ph, sh, full_init) == 0) {
-				pthread_mutex_lock(&nv->mtx);
-				nv->hw_initialized = 1;
-				nv->hw_enabled = 1;
-				nv->hw_seq = seq;
-				nv->hw_poll_div = pdiv;
-				if (z_trim) nv->last_z_trim_us = now_us();
-				if (reacq || z_trim || hz_jump) nv->reacquires++;
-				if (mode_changed) {
-					nv->ov_k = 0;
-					nv->ov_t0_us = now_us();
-				}
-				pthread_mutex_unlock(&nv->mtx);
+				nv3d_pacer_cfg_done(nv, seq, pdiv, z_trim, reacq || z_trim || hz_jump, mode_changed);
 				prev_seq = seq;
 				prev_pdiv = pdiv;
 				prev_ov = ov_hz;
@@ -1918,6 +1972,130 @@ static void nv3d_crystal_reanchor(nv3d_ctx *nv, double ts, int64_t k)
 	}
 }
 
+/* Least-squares sums of y over x = a..b-1 (x is the frame index within the run). */
+typedef struct { double n, x, y, xx, xy, yy; } nv3d_lsq;
+
+static nv3d_lsq nv3d_lsq_sum(const double *y, int a, int b)
+{
+	nv3d_lsq s = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+	for (int i = a; i < b; i++) {
+		double x = (double)i;
+		s.n += 1.0;
+		s.x += x;
+		s.y += y[i];
+		s.xx += x * x;
+		s.xy += x * y[i];
+		s.yy += y[i] * y[i];
+	}
+	return s;
+}
+
+/* Centred sums of one group into cxx, cxy, cyy. */
+static void nv3d_lsq_centre(const nv3d_lsq *s, double *cxx, double *cxy, double *cyy)
+{
+	*cxx += s->xx - s->x * s->x / s->n;
+	*cxy += s->xy - s->x * s->y / s->n;
+	*cyy += s->yy - s->y * s->y / s->n;
+}
+
+/* Frames a..b-1 of a closed run (y = residual against the run's reference period): cut at the
+ * best single level step while it is significant, else store the piece's slope (mtx held). */
+static void nv3d_period_piece(nv3d_ctx *nv, const double *y, int a, int b)
+{
+	if (b - a < DPER_MIN_N + 1) return;
+	nv3d_lsq t = nv3d_lsq_sum(y, a, b);
+	double txx = 0.0, txy = 0.0, tyy = 0.0;
+	nv3d_lsq_centre(&t, &txx, &txy, &tyy);
+	double rss0 = tyy - txy * txy / txx;
+	double best = rss0;
+	int cut = -1;
+	nv3d_lsq l = nv3d_lsq_sum(y, a, a + 2);
+	for (int s = a + 2; s <= b - 2; s++) {
+		nv3d_lsq r = { t.n - l.n, t.x - l.x, t.y - l.y, t.xx - l.xx, t.xy - l.xy, t.yy - l.yy };
+		double cxx = 0.0, cxy = 0.0, cyy = 0.0;
+		nv3d_lsq_centre(&l, &cxx, &cxy, &cyy);
+		nv3d_lsq_centre(&r, &cxx, &cxy, &cyy);
+		double rss1 = cyy - cxy * cxy / cxx;
+		if (rss1 < best) { best = rss1; cut = s; }
+		double x = (double)s;
+		l.n += 1.0; l.x += x; l.y += y[s]; l.xx += x * x; l.xy += x * y[s]; l.yy += y[s] * y[s];
+	}
+	if (cut > 0 && best > 0.0 && (rss0 - best) * (double)(b - a - 3) > DPER_SPLIT_F * best) {
+		nv3d_period_piece(nv, y, a, cut);
+		nv3d_period_piece(nv, y, cut, b);
+		return;
+	}
+	nv->per_s[nv->per_head] = nv->per_ref + txy / txx;
+	nv->per_w[nv->per_head] = txx;
+	nv->per_head = (nv->per_head + 1) % DPER_KEEP;
+	if (nv->per_cnt < DPER_KEEP) nv->per_cnt++;
+}
+
+/* Close the open run (mtx held): cut it into pieces, store their slopes, and set the estimate
+ * to the weighted lower median of the stored samples. */
+static void nv3d_period_close(nv3d_ctx *nv)
+{
+	int n = (int)(nv->per_kl - nv->per_k0) + 1;
+	nv->per_open = 0;
+	if (n < DPER_MIN_N + 1) return;
+	double y[DPER_RING];
+	double t0 = nv->per_rt[nv->per_k0 & (DPER_RING - 1)];
+	for (int i = 0; i < n; i++)
+		y[i] = nv->per_rt[(nv->per_k0 + i) & (DPER_RING - 1)] - t0 - (double)i * nv->per_ref;
+	nv3d_period_piece(nv, y, 0, n);
+	if (nv->per_cnt == 0) return;
+	double s[DPER_KEEP], w[DPER_KEEP];
+	double total = 0.0;
+	for (int i = 0; i < nv->per_cnt; i++) {
+		double v = nv->per_s[i], wv = nv->per_w[i];
+		int j = i;
+		for (; j > 0 && s[j - 1] > v; j--) { s[j] = s[j - 1]; w[j] = w[j - 1]; }
+		s[j] = v;
+		w[j] = wv;
+		total += wv;
+	}
+	double cum = 0.0;
+	int m = 0;
+	while (m < nv->per_cnt - 1 && (cum += w[m]) < 0.5 * total) m++;
+	nv->per_est = s[m];
+}
+
+/* Forget the period estimate: a new feedback epoch (first lock, or a newly adopted rate). */
+static void nv3d_period_clear(nv3d_ctx *nv)
+{
+	nv->per_open = 0;
+	nv->per_cnt = 0;
+	nv->per_head = 0;
+	nv->per_est = 0.0;
+}
+
+/* Feed one presented native-rate frame to the estimator and publish the period (mtx held).
+ * The PLL period and the pacer's long-baseline period (crystal_period_us, crystal_n) are the
+ * estimate while one exists, else the nominal period: never a value derived from phase error. */
+static void nv3d_period_feed(nv3d_ctx *nv, int64_t k, double t)
+{
+	double ref = nv->per_cnt > 0 ? nv->per_est : nv->track_nom_period_us;
+	int clean = nv->per_open && k == nv->per_kl + 1 && fabs((t - nv->per_tl) - ref) <= DPER_CLEAN_US;
+	if (!clean || k - nv->per_k0 > (int64_t)DPER_MAX_N) {
+		if (nv->per_open) nv3d_period_close(nv);
+		nv->per_k0 = k;
+		nv->per_ref = ref;
+		nv->per_open = 1;
+	}
+	nv->per_kl = k;
+	nv->per_tl = t;
+	nv->per_rt[k & (DPER_RING - 1)] = t;
+	if (nv->per_cnt > 0) {
+		nv->disp_period_us = nv->per_est;
+		nv->crystal_period_us = nv->per_est;
+		nv->crystal_n = DPER_VALID_N;
+	} else {
+		nv->disp_period_us = nv->track_nom_period_us;
+		nv->crystal_period_us = nv->track_nom_period_us;
+		nv->crystal_n = 0u;
+	}
+}
+
 static const char *const nv3d_step_names[5] = { "none", "first lock", "slot count restart", "rate adopted", "confirmed step" };
 
 /* Record one timeline event in the ring (caller holds mtx). Returns 1 when the caller must print
@@ -1941,6 +2119,8 @@ static int nv3d_step_record(nv3d_ctx *nv, int kind, double t_us, int64_t slot, d
  * Slots count commits, and eyes alternate per commit, so slot parity is content parity: anchoring
  * (k_ref, t_ref_us) on a measured display instant keeps the emitter's eye tied to the image
  * that is on the panel through any late flip, missed vblank or discarded commit.
+ * Native rate: the loop corrects phase only and the period comes from nv3d_period_feed.
+ * CPU-paced: Type-II loop with the long-baseline crystal estimate.
  * Runs on the presenter thread (from the feedback dispatch). */
 static void nv3d_display_hint(nv3d_ctx *nv, int64_t slot_k, double t_disp_us, double t_commit_us)
 {
@@ -1949,6 +2129,7 @@ static void nv3d_display_hint(nv3d_ctx *nv, int64_t slot_k, double t_disp_us, do
 	double ev_err = 0.0, ev_period = 0.0;
 	uint64_t ev_skip = 0;
 	pthread_mutex_lock(&nv->mtx);
+	nv->fb_native = !paced;
 	nv->fb_presented++;
 	double lat = t_disp_us - t_commit_us;
 	nv->fb_latency_us = nv->fb_latency_us > 0.0 ? nv->fb_latency_us + 0.05 * (lat - nv->fb_latency_us) : lat;
@@ -1964,9 +2145,10 @@ static void nv3d_display_hint(nv3d_ctx *nv, int64_t slot_k, double t_disp_us, do
 			nv->crystal_n = 0u;
 			nv->vrr_dt_ema_us = 0.0;
 			nv->vrr_rate_cnt = 0;
+			nv3d_period_clear(nv);
 			ev_kind = NV3D_STEP_FIRST_LOCK;
 		} else {
-			nv3d_crystal_reanchor(nv, t_disp_us, slot_k);
+			if (paced) nv3d_crystal_reanchor(nv, t_disp_us, slot_k);
 			nv->fb_steps++;
 			ev_kind = NV3D_STEP_SLOT_RESTART;
 		}
@@ -1999,8 +2181,7 @@ static void nv3d_display_hint(nv3d_ctx *nv, int64_t slot_k, double t_disp_us, do
 				ev_err = nv->vrr_dt_ema_us - nv->disp_period_us;
 				nv->disp_period_us = nv->vrr_dt_ema_us;
 				nv->track_nom_period_us = nv->vrr_dt_ema_us;
-				nv->crystal_period_us = nv->vrr_dt_ema_us;
-				nv->crystal_n = 0u;
+				nv3d_period_clear(nv);
 				nv->last_z_trim_us = 0.0;
 				nv->t_ref_us = t_disp_us;
 				nv->k_ref = slot_k;
@@ -2021,32 +2202,32 @@ static void nv3d_display_hint(nv3d_ctx *nv, int64_t slot_k, double t_disp_us, do
 	nv->prev_raw_swap_us = t_disp_us;
 	nv->fb_prev_k = slot_k;
 
-	double p_nom = paced ? (1e6 / nv->fb_paced_hz)
-	               : (nv->track_nom_period_us > 100.0 ? nv->track_nom_period_us : (1e6 / nv->req_disp_hz));
 	double p = nv->disp_period_us;
 	double t_pred = nv->t_ref_us + (double)dk * p;
 	double err = t_disp_us - t_pred;
-	double step_thr = paced ? PLL_OUTLIER_US : DPLL_STEP_FRAC * p;
+	double step_thr = paced ? PLL_OUTLIER_US : DPLL_STEP_NATIVE_US;
 	if (fabs(err) < step_thr) {
 		nv->step_cnt = 0;
 		nv->t_ref_us = t_pred + (paced ? PLL_ALPHA : DPLL_ALPHA) * err;
 		nv->k_ref = slot_k;
 		nv->fb_err_sq_ema = nv->fb_err_sq_ema > 0.0 ? 0.98 * nv->fb_err_sq_ema + 0.02 * err * err : err * err;
-		if (dk == 1) {
-			double np = p + (paced ? PLL_BETA : DPLL_BETA) * err;
+		if (paced && dk == 1) {
+			double p_nom = 1e6 / nv->fb_paced_hz;
+			double np = p + PLL_BETA * err;
 			if (np < p_nom * 0.9950) np = p_nom * 0.9950;
 			if (np > p_nom * 1.0050) np = p_nom * 1.0050;
 			nv->disp_period_us = np;
 			if (fabs(err) < 1200.0) nv3d_crystal_sample(nv, t_disp_us, p_nom, 0.0060);
 		}
 	} else {
-		if (nv->step_cnt > 0 && fabs(err - nv->step_err_us) < DPLL_STEP_MATCH_US) nv->step_cnt++;
+		double match = paced ? DPLL_MATCH_PACED_US : DPLL_MATCH_NATIVE_US;
+		if (nv->step_cnt > 0 && fabs(err - nv->step_err_us) < match) nv->step_cnt++;
 		else { nv->step_cnt = 1; nv->step_err_us = err; }
 		if (nv->step_cnt >= (paced ? DPLL_CONFIRM_PACED : DPLL_CONFIRM_NATIVE)) {
 			nv->t_ref_us = t_disp_us;
 			nv->k_ref = slot_k;
 			nv->step_cnt = 0;
-			nv3d_crystal_reanchor(nv, t_disp_us, slot_k);
+			if (paced) nv3d_crystal_reanchor(nv, t_disp_us, slot_k);
 			nv->reacquire_req = 1;
 			nv->fb_steps++;
 			ev_kind = NV3D_STEP_CONFIRMED;
@@ -2055,6 +2236,7 @@ static void nv3d_display_hint(nv3d_ctx *nv, int64_t slot_k, double t_disp_us, do
 		}
 	}
 out:
+	if (!paced) nv3d_period_feed(nv, slot_k, t_disp_us);
 	ev_period = nv->disp_period_us;
 	pthread_mutex_unlock(&nv->mtx);
 	if (ev_print) {
