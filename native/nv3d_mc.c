@@ -1,4 +1,4 @@
-/* nv3d_mc.c (v4.7.3): 3-thread decoupled EGL presenter + Col-Shut1px GLSL 330 Core + libusb-1.0
+/* nv3d_mc.c (v4.7.4): 3-thread decoupled EGL presenter + spatial-blanked GLSL 330 Core + libusb-1.0
  * + JNI driver for Minecraft 26.3 NVIDIA 3D Vision 2 (P854 0955:7003->0955:0007 + P1431).
  *
  * The master clock is the DISPLAY, observed, never assumed. Every commit carries a
@@ -355,10 +355,20 @@ static const char *STEREO_FS_SRC =
 	"        fragColor = vec4(col, 1.0);\n"
 	"        return;\n"
 	"    }\n"
-	"    if (u_col_mode < 2) {\n"
+	"    if (u_col_mode != 2) {\n"
+	"        /* Branchless bitwise spatial blanking for modes {0,1,4,5,6,7} (3=Full-SBS returned above):\n"
+	"         *   0=Col-Shut1px (x&1), 1=Col-Shut2px ((x>>1)&1),\n"
+	"         *   4=Row-Shut1px (y&1), 5=Row-Shut2px ((y>>1)&1),\n"
+	"         *   6=Check-1px ((x^y)&1), 7=Check-2px (((x>>1)^(y>>1))&1).\n"
+	"         * Row-Shut and Checkerboard modes keep Left/Right on disjoint pixels (zero L<->R VA\n"
+	"         * transitions) while balancing horizontal 1-col / 2-col VA polarity inversion 50/50. */\n"
 	"        int px = int(gl_FragCoord.x);\n"
-	"        int colBit = (px >> u_col_mode) & 1;\n"
-	"        if (colBit != u_seq_eye) {\n"
+	"        int py = int(gl_FragCoord.y);\n"
+	"        int sh = u_col_mode & 1;\n"
+	"        int useX = (0xC3 >> u_col_mode) & 1;\n"
+	"        int useY = (u_col_mode >> 2) & 1;\n"
+	"        int maskBit = (((px >> sh) & useX) ^ ((py >> sh) & useY)) & 1;\n"
+	"        if (maskBit != u_seq_eye) {\n"
 	"            fragColor = vec4(0.0, 0.0, 0.0, 1.0);\n"
 	"            return;\n"
 	"        }\n"
@@ -949,10 +959,14 @@ enum {
 	NV3D_SEQ_ALT    = 2,
 	NV3D_SEQ_AUTO   = 3,
 
-	NV3D_COL_1PX    = 0,
-	NV3D_COL_2PX    = 1,
-	NV3D_COL_FULL   = 2,
-	NV3D_COL_SBS    = 3,
+	NV3D_COL_1PX      = 0,
+	NV3D_COL_2PX      = 1,
+	NV3D_COL_FULL     = 2,
+	NV3D_COL_SBS      = 3,
+	NV3D_COL_ROW_1PX  = 4,
+	NV3D_COL_ROW_2PX  = 5,
+	NV3D_COL_CHK_1PX  = 6,
+	NV3D_COL_CHK_2PX  = 7,
 
 	NV3D_RENDER_DUAL      = 0,
 	NV3D_RENDER_DIBR_Z    = 1,
@@ -1302,7 +1316,7 @@ static inline int resolve_seq(int req_seq, double disp_hz)
 
 static inline int clamp_col_mode(int m)
 {
-	return (m >= NV3D_COL_1PX && m <= NV3D_COL_SBS) ? m : NV3D_COL_1PX;
+	return (m >= NV3D_COL_1PX && m <= NV3D_COL_CHK_2PX) ? m : NV3D_COL_1PX;
 }
 
 static inline int clamp_render_mode(int m)
@@ -3352,7 +3366,7 @@ void nv3d_presenter_publish(nv3d_ctx *nv, uint32_t tex_l, uint32_t tex_r, int w,
 	nv->pub_gen++;
 	nv->pres_swap_eyes = swap_eyes ? 1 : 0;
 	nv->pres_cal_card  = cal_card ? 1 : 0;
-	nv->pres_col_mode  = clamp_col_mode(col_mode);
+	__atomic_store_n(&nv->pres_col_mode, clamp_col_mode(col_mode), __ATOMIC_RELEASE);
 	nv->pres_xtalk     = clamp_xtalk(xtalk);
 	pthread_mutex_unlock(&nv->pres_mtx);
 }
@@ -3385,7 +3399,7 @@ void nv3d_presenter_publish_dibr(nv3d_ctx *nv, uint32_t tex_color, uint32_t tex_
 	nv->pub_gen++;
 	nv->pres_swap_eyes = swap_eyes ? 1 : 0;
 	nv->pres_cal_card  = cal_card ? 1 : 0;
-	nv->pres_col_mode  = clamp_col_mode(col_mode);
+	__atomic_store_n(&nv->pres_col_mode, clamp_col_mode(col_mode), __ATOMIC_RELEASE);
 	nv->pres_xtalk     = clamp_xtalk(xtalk);
 	pthread_mutex_unlock(&nv->pres_mtx);
 }
@@ -3433,7 +3447,7 @@ void nv3d_presenter_set_flags(nv3d_ctx *nv, int swap_eyes, int cal_card, int col
 	pthread_mutex_lock(&nv->pres_mtx);
 	nv->pres_swap_eyes = swap_eyes ? 1 : 0;
 	nv->pres_cal_card  = cal_card ? 1 : 0;
-	nv->pres_col_mode  = clamp_col_mode(col_mode);
+	__atomic_store_n(&nv->pres_col_mode, clamp_col_mode(col_mode), __ATOMIC_RELEASE);
 	nv->pres_xtalk     = clamp_xtalk(xtalk);
 	pthread_mutex_unlock(&nv->pres_mtx);
 

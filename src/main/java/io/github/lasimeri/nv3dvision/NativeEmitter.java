@@ -9,7 +9,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Zero-allocation JNI bridge to libnv3d_mc.so (v4.7.3):
+ * Zero-allocation JNI bridge to libnv3d_mc.so (v4.7.4):
  *   - Decoupled pure-C VRR-wired EGL Col-Shut1px / Col-Shut2px / Full-Shut GLSL 330 Presenter
  *   - Native C FX2LP USB IR Pacer Thread (0955:7003 -> 0955:0007, Dynamic VRR Follower + Z crystal trim)
  */
@@ -27,6 +27,11 @@ public final class NativeEmitter {
     public static final int COL_SHUT_2PX  = 1;
     public static final int COL_FULL_SHUT = 2;
     public static final int COL_FULL_SBS  = 3;
+    public static final int COL_ROW_1PX   = 4;
+    public static final int COL_ROW_2PX   = 5;
+    public static final int COL_CHK_1PX   = 6;
+    public static final int COL_CHK_2PX   = 7;
+    public static final int COL_MODE_COUNT = 8;
 
     public static final int RENDER_DUAL      = 0;
     public static final int RENDER_DIBR_Z    = 1;

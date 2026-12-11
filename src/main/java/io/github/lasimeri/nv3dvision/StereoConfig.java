@@ -9,7 +9,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Persistent configuration for NVIDIA 3D Vision 2 (P854 + P1431) in Minecraft 26.3 (v4.7.3).
+ * Persistent configuration for NVIDIA 3D Vision 2 (P854 + P1431) in Minecraft 26.3 (v4.7.4).
  * Since v4.7.0 the display is the master clock: vrrSyncHz = 0 presents one frame per compositor
  * cycle at the panel's own rate and phase is counted from the measured display instant of the
  * eye's frame. A vrrSyncHz of 30..180 paces commits on the CPU clock instead; the compositor then
@@ -38,7 +38,7 @@ public final class StereoConfig {
     public double emitOverrideHz = 0.0;              /* 0 = VRR-PLL crystal-immune sync (48.00 Hz USB on 96.00 Hz IR) */
     public double vrrSyncHz = 0.0;                   /* 0 = display-locked (one frame per compositor cycle); 30..180 = CPU-paced */
     public boolean vrrForce = false;                 /* true = skip windowed quantization fallback */
-    public int colMode = NativeEmitter.COL_SHUT_1PX; /* 0=Col-Shut1px, 1=Col-Shut2px, 2=Full-Shut, 3=Full-SBS */
+    public int colMode = NativeEmitter.COL_SHUT_1PX; /* 0=Col-1px, 1=Col-2px, 2=Full, 3=SBS, 4=Row-1px, 5=Row-2px, 6=Check-1px, 7=Check-2px */
     public int renderMode = NativeEmitter.RENDER_DUAL; /* 0=Dual-Pass, 1=Single-Pass DIBR (GPU Z), 2=DIBR (Depth Anything V2) */
     public float depthStab = 0.72f;                  /* Temporal depth stabilization strength [0.0..0.95] */
     public boolean sbsExact1080 = true;              /* true = exact 3840x1080 1:1 letterbox in Full-SBS */
@@ -65,7 +65,7 @@ public final class StereoConfig {
         if (seqMode < NativeEmitter.SEQ_HOLD2 || seqMode > NativeEmitter.SEQ_AUTO) {
             seqMode = NativeEmitter.SEQ_AUTO;
         }
-        if (colMode < NativeEmitter.COL_SHUT_1PX || colMode > NativeEmitter.COL_FULL_SBS) {
+        if (colMode < NativeEmitter.COL_SHUT_1PX || colMode >= NativeEmitter.COL_MODE_COUNT) {
             colMode = NativeEmitter.COL_SHUT_1PX;
         }
         if (renderMode < NativeEmitter.RENDER_DUAL || renderMode > NativeEmitter.RENDER_DIBR_DAV2) {
@@ -117,6 +117,10 @@ public final class StereoConfig {
             case NativeEmitter.COL_SHUT_2PX  -> "Col-Shut2px";
             case NativeEmitter.COL_FULL_SHUT -> "Full-Shut";
             case NativeEmitter.COL_FULL_SBS  -> sbsExact1080 ? "Full-SBS-3840x1080" : "Full-SBS";
+            case NativeEmitter.COL_ROW_1PX   -> "Row-Shut1px";
+            case NativeEmitter.COL_ROW_2PX   -> "Row-Shut2px";
+            case NativeEmitter.COL_CHK_1PX   -> "Check-1px";
+            case NativeEmitter.COL_CHK_2PX   -> "Check-2px";
             default                          -> "Col-Shut1px";
         };
     }

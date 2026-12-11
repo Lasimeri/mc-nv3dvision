@@ -34,7 +34,7 @@ Under variable refresh KWin flips as soon as its own composite pass finishes, so
 
 Without a Wayland surface or `wp_presentation` the driver falls back to the swap-time PLL of earlier versions and the HUD shows `[!NO-DISPLAY-FEEDBACK]`.
 
-## Default Configuration (`v4.7.3+mc26.3`, `schemaVersion = 17`)
+## Default Configuration (`v4.7.4+mc26.3`, `schemaVersion = 17`)
 
 - **Presentation:** display-locked (`vrrSyncHz = 0`), one frame per compositor cycle at the mode's own rate. The default target is the 3840x2160@143.99 mode: 72 Hz per eye, `0xAA` sync packet every 3rd refresh = 48 Hz.
 - **Game frame-rate:** `targetGameFps = 24.0`, 3 stereo pairs (6 refreshes) per game frame. On a 120 Hz class mode the same build gives 60 Hz per eye, sync at 60 Hz, and `/stereo3d fps 30` restores an exact 2:1.
@@ -65,7 +65,7 @@ Requirements:
 
 ```bash
 ./build.sh
-cp dist/nv3dvision-4.7.3+mc26.3.jar ~/.minecraft/mods/
+cp dist/nv3dvision-4.7.4+mc26.3.jar ~/.minecraft/mods/
 ```
 
 Environment overrides supported by `build.sh`: `JDK`, `MC_DIR`, `MC_JAR`, `FAPI_JAR`, `NVST_FW`.
@@ -100,7 +100,7 @@ Two environment switches exist for diagnosis: `NV3D_NO_FEEDBACK=1` makes the dri
 ### Hotkeys
 | Key | Action |
 |---|---|
-| `F6` | Cycle optical mode (`Col-Shut1px` / `Col-Shut2px` / `Full-Shut` / `Full-SBS`) |
+| `F6` | Cycle optical mode (`Col-Shut1px` / `Col-Shut2px` / `Full-Shut` / `Full-SBS` / `Row-Shut1px` / `Row-Shut2px` / `Check-1px` / `Check-2px`) |
 | `F7` | Swap eyes (`R/L` <-> `L/R`) and reacquire emitter lock |
 | `F8` | Toggle 3D Vision ON/OFF |
 | `F9` | Toggle native-resolution `L / R` optical calibration card |
@@ -115,7 +115,7 @@ Two environment switches exist for diagnosis: `NV3D_NO_FEEDBACK=1` makes the dri
 - `/stereo3d eye-hz <30..90>` : CPU-paced per-eye switching rate (`60-180 Hz` Alt)
 - `/stereo3d poll <auto | 30..180>` : emitter polling harmonic to the display, or an explicit rate
 - `/stereo3d swap` : swap eye polarity (`R/L` <-> `L/R`)
-- `/stereo3d mode <col1px | col2px | full | sbs>` : output mode
+- `/stereo3d mode <col1px | col2px | full | sbs | row1px | row2px | check1px | check2px>` : output mode
 - `/stereo3d render <dual | dibr-z | dibr-dav2>` : stereo render pipeline
 - `/stereo3d xtalk <0..18>` : linear-RGB crosstalk cancellation percentage
 - `/stereo3d sep <0.5..6.5>` : infinity eye separation (% of screen width)
