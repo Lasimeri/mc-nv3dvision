@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "nv3dvision",
-  "version": "4.7.4+mc26.3",
+  "version": "4.7.5+mc26.3",
   "name": "NVIDIA 3D Vision 2 Stereo",
   "description": "Stereoscopic 3D for NVIDIA 3D Vision 2 glasses. The display is the master clock: one frame per compositor cycle, emitter timing and eye parity driven by the measured display instant of every frame (wp_presentation). Dual-pass, DIBR-Z, Depth Anything V2 and Full-SBS rendering.",
   "authors": ["lasimeri"],

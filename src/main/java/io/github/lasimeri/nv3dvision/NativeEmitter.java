@@ -9,7 +9,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Zero-allocation JNI bridge to libnv3d_mc.so (v4.7.4):
+ * Zero-allocation JNI bridge to libnv3d_mc.so (v4.7.5):
  *   - Decoupled pure-C VRR-wired EGL Col-Shut1px / Col-Shut2px / Full-Shut GLSL 330 Presenter
  *   - Native C FX2LP USB IR Pacer Thread (0955:7003 -> 0955:0007, Dynamic VRR Follower + Z crystal trim)
  */
@@ -221,6 +221,18 @@ public final class NativeEmitter {
         }
     }
 
+    public static void setColorProbe(long handle, boolean on) {
+        if (loaded && handle != 0L) {
+            nSetColorProbe(handle, on);
+        }
+    }
+
+    public static void colorProbeStats(long handle, double[] out12) {
+        if (loaded && handle != 0L && out12 != null && out12.length >= 12) {
+            nColorProbeStats(handle, out12);
+        }
+    }
+
     public static double maxShutterUs(double dispHz, int seq, double emitOverrideHz) {
         if (!loaded) return 6000.0;
         return nMaxShutterUs(dispHz, seq, emitOverrideHz);
@@ -265,6 +277,8 @@ public final class NativeEmitter {
     private static native void nPollInput(long ptr, int[] out3);
     private static native void nStats(long ptr, double[] out20);
     private static native void nDisplayStats(long ptr, double[] out8);
+    private static native void nSetColorProbe(long ptr, boolean on);
+    private static native void nColorProbeStats(long ptr, double[] out12);
     private static native double nMaxShutterUs(double dispHz, int seq, double emitOverrideHz);
     private static native void nWaitPairBoundary(long ptr, int pairDiv);
     private static native void nClose(long ptr);

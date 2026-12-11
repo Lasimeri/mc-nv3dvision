@@ -122,6 +122,7 @@ public final class StereoEngine {
     private final double[] nativeStats = new double[20];
     private final double[] dibrStats = new double[6];
     private final double[] displayStats = new double[8];
+    private final double[] colorProbeStats = new double[12];
     private final int[] hwInputBuf = new int[3];
     private long lastStatsPollNs = 0L;
     private long rateWindowStartNs = 0L;
@@ -305,6 +306,7 @@ public final class StereoEngine {
             NativeEmitter.stats(nativeHandle, nativeStats);
             NativeEmitter.dibrStats(nativeHandle, dibrStats);
             NativeEmitter.displayStats(nativeHandle, displayStats);
+            NativeEmitter.colorProbeStats(nativeHandle, colorProbeStats);
         }
 
         if (vrrCfgDirty && nativeHandle != 0L) {
@@ -685,6 +687,16 @@ public final class StereoEngine {
     public double statDisplayJitterUs() { return displayStats[4]; }
     public double statDisplayLatencyMs(){ return displayStats[5] * 1e-3; }
     public double statDisplayHz()       { return displayStats[6] > 100.0 ? 1e6 / displayStats[6] : 0.0; }
+
+    /* Async PBO + SWAR live GPU RGB color probe */
+    public void setColorProbe(boolean on) {
+        if (nativeHandle != 0L) {
+            NativeEmitter.setColorProbe(nativeHandle, on);
+            NativeEmitter.colorProbeStats(nativeHandle, colorProbeStats);
+        }
+    }
+    public boolean isColorProbeEnabled()  { return colorProbeStats[0] > 0.5; }
+    public double[] colorProbeStats()     { return colorProbeStats; }
 
     public String vrrBadge() {
         return (cfg.vrrSyncHz >= 30.0)

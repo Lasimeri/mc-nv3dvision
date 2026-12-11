@@ -78,7 +78,7 @@ public abstract class HudStereoMixin {
                 ? (eng.statDav2Ready() ? String.format("DIBR-DAv2 %.1fms", eng.statDav2Ms()) : "DIBR-Z(fb)")
                 : "DIBR-Z");
         String line1 = String.format(
-                "NV3D v4.7.4 | %s | %s xt=%.0f%% | Game %.1f/%.0f FPS | Pres %.1f Hz (max %.1fms) | IR %.1f Hz (%.1f/e) [%s]%s",
+                "NV3D v4.7.5 | %s | %s xt=%.0f%% | Game %.1f/%.0f FPS | Pres %.1f Hz (max %.1fms) | IR %.1f Hz (%.1f/e) [%s]%s",
                 rBadge, cfg.colModeName(), cfg.xtalk * 100.0f,
                 eng.measuredStereoFps(), cfg.targetGameFps,
                 eng.measuredPresentHz(), eng.presMaxDtMs(),
@@ -100,12 +100,24 @@ public abstract class HudStereoMixin {
                 eng.statDisplayHz(), eng.statDisplayJitterUs(), eng.statDisplayLatencyMs(),
                 eng.statDisplaySteps(), eng.statDiscarded());
 
+        boolean cpOn = eng.isColorProbeEnabled();
+        String line4 = null;
         int w = Math.max(Math.max(mc.font.width(line1), mc.font.width(line2)), mc.font.width(line3)) + 8;
-        gfx.fill(4, 4, 4 + w, 38, 0xA0080C12);
+        if (cpOn) {
+            double[] cp = eng.colorProbeStats();
+            line4 = String.format(
+                    "GPU-RGB (n=%.0f) L=(%.0f,%.0f,%.0f gex=%+.1f) R=(%.0f,%.0f,%.0f gex=%+.1f) | max|L-R|_G=%.1f max_dGex=%.1f",
+                    cp[1], cp[2], cp[3], cp[4], cp[8], cp[5], cp[6], cp[7], cp[9], cp[11], cp[10]);
+            w = Math.max(w, mc.font.width(line4) + 8);
+        }
+        gfx.fill(4, 4, 4 + w, cpOn ? 48 : 38, 0xA0080C12);
         int col1 = !eng.isDecoupledAttached() ? 0xFFFF6666
                 : (eng.hasEmitter() && eng.statP1431InSpec() && eng.statHarmonic() ? 0xFF55FF99 : 0xFFFFCC44);
         gfx.text(mc.font, line1, 8, 7, col1, true);
         gfx.text(mc.font, line2, 8, 17, 0xFFD0E4FF, true);
         gfx.text(mc.font, line3, 8, 27, eng.statFeedbackOk() ? 0xFFB8F0C8 : 0xFFFF6666, true);
+        if (line4 != null) {
+            gfx.text(mc.font, line4, 8, 37, 0xFFFFE088, true);
+        }
     }
 }
