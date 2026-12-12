@@ -47,7 +47,7 @@ public abstract class CameraStereoMixin implements StereoCameraAccess {
     private void nv3d$applyStereoCamera(
             CameraRenderState state, DeltaTracker deltaTracker, CallbackInfo ci) {
         StereoEngine eng = StereoEngine.get();
-        if (eng.isRenderingStereoEye()) {
+        if (eng.isRenderingStereoEye() || eng.currentSlotAction() == StereoEngine.SLOT_RENDER_DIBR) {
             eng.applyCameraStereo((Camera) (Object) this, state);
         }
     }

@@ -78,17 +78,20 @@ public abstract class HudStereoMixin {
                 ? (eng.statDav2Ready() ? String.format("DIBR-DAv2 %.1fms", eng.statDav2Ms()) : "DIBR-Z(fb)")
                 : "DIBR-Z");
         String line1 = String.format(
-                "NV3D v4.7.5 | %s | %s xt=%.0f%% | Game %.1f/%.0f FPS | Pres %.1f Hz (max %.1fms) | IR %.1f Hz (%.1f/e) [%s]%s",
+                "NV3D v4.8.0 | %s | %s xt=%.0f%% | Game %.1f/%.0f FPS | Pres %.1f Hz (max %.1fms) | IR %.1f Hz (%.1f/e) [%s]%s",
                 rBadge, cfg.colModeName(), cfg.xtalk * 100.0f,
                 eng.measuredStereoFps(), cfg.targetGameFps,
                 eng.measuredPresentHz(), eng.presMaxDtMs(),
                 emitHz, emitHz * 0.5, eng.resolvedSeqLabel(), flags
         );
+        double ovlpUs = eng.shutterOverlapUs();
+        String ovlpWarn = ovlpUs > 50.0 ? String.format(" [!OVLP +%.1fms]", ovlpUs * 1e-3) : "";
         String line2 = String.format(
-                "PLL %.2fHz jit %.1fus usb %.0fus err %.0f rea %.0f glErr %.0f | Sep %.1f%% IPD %.2f Conv %.1f | Ph %.0f Sh %.0f | %s%s%s%s",
+                "PLL %.2fHz jit %.1fus usb %.0fus err %.0f rea %.0f glErr %.0f | Sep %.1f%% IPD %.2f Conv %.1f | Ph %.0f Sh %.0f%s | %s%s%s%s",
                 eng.statDispPllHz(), eng.statJitterUs(), eng.statUsbUs(), eng.statErrs(), eng.statReacquires(), eng.presGlErrs(),
                 eng.effectiveInfParallaxPct(), cfg.ipdBlocks, cfg.convergenceBlocks,
                 cfg.phaseUs, eng.statEffShutterUs() > 1.0 ? eng.statEffShutterUs() : cfg.shutterUs,
+                ovlpWarn,
                 cfg.swapEyes ? "R/L" : "L/R",
                 cfg.crosshair3d ? " 3DX" : "",
                 cfg.handStereo ? " H3D" : "",
@@ -114,7 +117,7 @@ public abstract class HudStereoMixin {
         int col1 = !eng.isDecoupledAttached() ? 0xFFFF6666
                 : (eng.hasEmitter() && eng.statP1431InSpec() && eng.statHarmonic() ? 0xFF55FF99 : 0xFFFFCC44);
         gfx.text(mc.font, line1, 8, 7, col1, true);
-        gfx.text(mc.font, line2, 8, 17, 0xFFD0E4FF, true);
+        gfx.text(mc.font, line2, 8, 17, ovlpUs > 50.0 ? 0xFFFF8844 : 0xFFD0E4FF, true);
         gfx.text(mc.font, line3, 8, 27, eng.statFeedbackOk() ? 0xFFB8F0C8 : 0xFFFF6666, true);
         if (line4 != null) {
             gfx.text(mc.font, line4, 8, 37, 0xFFFFE088, true);

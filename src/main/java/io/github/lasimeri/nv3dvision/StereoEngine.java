@@ -22,6 +22,7 @@ import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
 import org.joml.Quaternionf;
 import org.joml.Vector3f;
+import org.lwjgl.opengl.GL11C;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -50,7 +51,7 @@ public final class StereoEngine {
             | GpuTexture.USAGE_COPY_SRC
             | GpuTexture.USAGE_TEXTURE_BINDING
             | GpuTexture.USAGE_RENDER_ATTACHMENT;
-    private static final int RING_SLOTS = 3;
+    private static final int RING_SLOTS = 5;
 
     /* NVIDIA GDC 2011 Real Eye Separation hard cap: max 6.5% screen width at infinity (zero divergence) */
     private static final float MAX_INF_PARALLAX_FRAC = 0.065f;
@@ -102,17 +103,19 @@ public final class StereoEngine {
     private final Matrix4f snapProj = new Matrix4f();
     private final Matrix4f handStereoScratch = new Matrix4f();
 
-    /* Triple-buffered RenderPearl GL texture ring (safe for concurrent Thread 2 read) */
+    /* 5-slot Pigeonhole-guarded RenderPearl GL texture ring (zero aliasing with Thread 2!) */
     private int texW = 0;
     private int texH = 0;
     private GpuFormat texFmt = null;
     private final GpuTexture[][] ringTex = new GpuTexture[RING_SLOTS][2];
     private final int[][] ringGlId = new int[RING_SLOTS][2];
+    private final int[] ringGlLeft = new int[RING_SLOTS];
     private final GpuTexture[] ringDepth = new GpuTexture[RING_SLOTS];
     private final int[] ringDepthGlId = new int[RING_SLOTS];
     private GpuFormat depthFmt = null;
     private GpuTexture[] retiredDepth = null;
     private int writeSlot = 0;
+    private int drawFlushTick = 0;
 
     /* Deferred texture retirement on resize so Thread 2 never touches a freed GL ID */
     private GpuTexture[][] retiredTex = null;
@@ -369,6 +372,20 @@ public final class StereoEngine {
     }
     public int activeEyeIndex()         { return currentSlotAction == SLOT_RENDER_RIGHT ? 1 : 0; }
 
+    /** Breaks monolithic game_ctx GPFIFO pushbuffers into sub-ms preemptible kickoffs on NVIDIA. */
+    public void onGameMultiDrawFlush() {
+        if (decoupledAttached) {
+            GL11C.glFlush();
+        }
+    }
+
+    /** Branchless 1/8 draw flush cadence for individual vanilla/entity/GUI draws. */
+    public void onGameDrawFlushTick() {
+        if (decoupledAttached && ((++drawFlushTick & 7) == 0)) {
+            GL11C.glFlush();
+        }
+    }
+
     public void captureAndPublishEye(RenderTarget mainTarget) {
         if (!cfg.enabled || mainTarget == null) return;
         GpuTexture src = mainTarget.getColorTexture();
@@ -400,6 +417,7 @@ public final class StereoEngine {
 
         CommandEncoder enc = RenderSystem.getDevice().createCommandEncoder();
         if (currentSlotAction == SLOT_RENDER_DIBR) {
+            writeSlot = NativeEmitter.pickFreeSlot(nativeHandle, ringGlLeft, writeSlot);
             enc.copyTextureToTexture(src, ringTex[writeSlot][0], 0, 0, 0, 0, 0, w, h);
             int glD = 0;
             GpuTexture dsrc = mainTarget.getDepthTexture();
@@ -412,11 +430,16 @@ public final class StereoEngine {
             }
             publishCurrentDibrSlot(w, h, glD);
         } else if (currentSlotAction == SLOT_RENDER_LEFT) {
+            writeSlot = NativeEmitter.pickFreeSlot(nativeHandle, ringGlLeft, writeSlot);
             enc.copyTextureToTexture(src, ringTex[writeSlot][0], 0, 0, 0, 0, 0, w, h);
+            if (decoupledAttached) {
+                GL11C.glFlush();
+            }
         } else if (currentSlotAction == SLOT_RENDER_RIGHT) {
             enc.copyTextureToTexture(src, ringTex[writeSlot][1], 0, 0, 0, 0, 0, w, h);
             publishCurrentWriteSlot(w, h);
         } else if (currentSlotAction == SLOT_RENDER_MONO_MENU) {
+            writeSlot = NativeEmitter.pickFreeSlot(nativeHandle, ringGlLeft, writeSlot);
             enc.copyTextureToTexture(src, ringTex[writeSlot][0], 0, 0, 0, 0, 0, w, h);
             enc.copyTextureToTexture(src, ringTex[writeSlot][1], 0, 0, 0, 0, 0, w, h);
             publishCurrentWriteSlot(w, h);
@@ -698,6 +721,18 @@ public final class StereoEngine {
     public boolean isColorProbeEnabled()  { return colorProbeStats[0] > 0.5; }
     public double[] colorProbeStats()     { return colorProbeStats; }
 
+    /** Microseconds the shutter open window spills into the opposite eye's refresh (> 0 = bleed). */
+    public double shutterOverlapUs() {
+        double ehz = statEmitHz();
+        if (ehz < 30.0) ehz = statDispPllHz();
+        if (ehz < 30.0) return 0.0;
+        double p = 1_000_000.0 / ehz;
+        double ph = cfg.phaseUs % p;
+        if (ph < 0.0) ph += p;
+        double sh = statEffShutterUs() > 1.0 ? statEffShutterUs() : cfg.shutterUs;
+        return (ph + sh) - p;
+    }
+
     public String vrrBadge() {
         return (cfg.vrrSyncHz >= 30.0)
                 ? String.format("CPU-PACE %.0fHz", cfg.vrrSyncHz)
@@ -733,8 +768,9 @@ public final class StereoEngine {
                 ringTex[s][1] = null;
                 ringGlId[s][0] = 0;
                 ringGlId[s][1] = 0;
+                ringGlLeft[s] = 0;
             }
-            retireCountdown = 3;
+            retireCountdown = RING_SLOTS;
         }
         GpuDevice dev = RenderSystem.getDevice();
         for (int s = 0; s < RING_SLOTS; s++) {
@@ -742,6 +778,7 @@ public final class StereoEngine {
                 ringTex[s][e] = dev.createTexture("nv3d_ring_" + s + "_" + e, TEX_USAGE, fmt, w, h, 1, 1);
                 ringGlId[s][e] = glTexId(ringTex[s][e]);
             }
+            ringGlLeft[s] = ringGlId[s][0];
         }
         texW = w;
         texH = h;
@@ -761,7 +798,7 @@ public final class StereoEngine {
                 ringDepth[s] = null;
                 ringDepthGlId[s] = 0;
             }
-            if (retireCountdown <= 0) retireCountdown = 3;
+            if (retireCountdown <= 0) retireCountdown = RING_SLOTS;
         }
         GpuDevice dev = RenderSystem.getDevice();
         for (int s = 0; s < RING_SLOTS; s++) {

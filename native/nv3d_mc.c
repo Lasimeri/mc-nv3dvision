@@ -1,5 +1,5 @@
-/* nv3d_mc.c (v4.7.5): 3-thread decoupled EGL presenter + spatial-blanked GLSL 330 Core + libusb-1.0
- * + async PBO/SWAR GPU color probe + JNI driver for Minecraft 26.3 NVIDIA 3D Vision 2 (P854 + P1431).
+/* nv3d_mc.c (v4.8.0): 3-thread decoupled EGL presenter + spatial-blanked GLSL 330 Core + libusb-1.0
+ * + Pigeonhole 5-slot ownership guard + GPU timeslice preemption + async PBO/SWAR color probe.
  *
  * The master clock is the DISPLAY, observed, never assumed. Every commit carries a
  * wp_presentation feedback request; the compositor answers with the instant that frame reached
@@ -1271,6 +1271,7 @@ typedef struct nv3d_ctx {
 	int pres_attached;
 	int pres_stop;
 	int pres_shader_ok;
+	int pres_no_err;
 	EGLDisplay egl_dpy;
 	EGLSurface egl_win_surf;
 	EGLSurface egl_dummy_surf;
@@ -1301,6 +1302,12 @@ typedef struct nv3d_ctx {
 	GLuint front_tex[2];
 	int front_w, front_h;
 	int front_valid;
+
+	/* Lock-free atomic L-eye GL texture ownership snapshot for Pigeonhole 5-slot zero-aliasing ring */
+	uint32_t own_front_l;
+	uint32_t own_ready_l;
+	uint32_t own_pend_l;
+	uint32_t own_pub_l;
 
 	/* Presentation render options */
 	int pres_swap_eyes;
@@ -1698,9 +1705,10 @@ static void sleep_until_us(double target_us, double reserve_us)
 	}
 }
 
-/* A timing-block write succeeded (caller does not hold mtx): record the emitter state it set.
- * retimed: a reacquire, Z trim or hz jump, counted in reacquires. */
-static void nv3d_pacer_cfg_done(nv3d_ctx *nv, int seq, int pdiv, int z_trim, int retimed, int mode_changed)
+/* A timing-block write succeeded (caller does not hold mtx): record the emitter state it set
+ * and reload the freshest (k_ref, t_ref, disp_p) anchor in case display feedback arrived during USB write. */
+static void nv3d_pacer_cfg_done(nv3d_ctx *nv, int seq, int pdiv, int z_trim, int retimed, int mode_changed,
+                                int64_t *io_k_ref, double *io_t_ref, double *io_disp_p)
 {
 	pthread_mutex_lock(&nv->mtx);
 	nv->hw_initialized = 1;
@@ -1713,6 +1721,9 @@ static void nv3d_pacer_cfg_done(nv3d_ctx *nv, int seq, int pdiv, int z_trim, int
 		nv->ov_k = 0;
 		nv->ov_t0_us = now_us();
 	}
+	if (io_k_ref) *io_k_ref = nv->k_ref;
+	if (io_t_ref) *io_t_ref = nv->t_ref_us;
+	if (io_disp_p && nv->disp_period_us > 100.0) *io_disp_p = nv->disp_period_us;
 	pthread_mutex_unlock(&nv->mtx);
 }
 
@@ -1849,7 +1860,8 @@ static void *nv3d_pacer(void *arg)
 		if (need_cfg) {
 			if (hw_apply_timing(nv, eff_emit_hz, ph, sh, full_init) == 0) {
 				double t_wr_done = now_us();
-				nv3d_pacer_cfg_done(nv, seq, pdiv, z_trim, reacq || z_trim || hz_jump, mode_changed);
+				nv3d_pacer_cfg_done(nv, seq, pdiv, z_trim, reacq || z_trim || hz_jump, mode_changed,
+				                    &k_ref, &t_ref, &disp_p);
 				prev_seq = seq;
 				prev_pdiv = pdiv;
 				prev_ov = ov_hz;
@@ -2919,6 +2931,8 @@ static void *nv3d_present_thread(void *arg)
 			nv->pub_fence = NULL;
 			seen_gen = nv->pub_gen;
 			have_pend = 1;
+			__atomic_store_n(&nv->own_pend_l, (uint32_t)pend_tex[0], __ATOMIC_SEQ_CST);
+			__atomic_store_n(&nv->own_pub_l, 0u, __ATOMIC_SEQ_CST);
 		}
 		int swap_eyes     = nv->pres_swap_eyes;
 		int cal_card      = nv->pres_cal_card;
@@ -3034,14 +3048,18 @@ static void *nv3d_present_thread(void *arg)
 					nv->ready_w = pend_w;
 					nv->ready_h = pend_h;
 					nv->ready_valid = 1;
+					/* Keep source ring texture pend_tex[0] pinned across this swap while dibr_gl_pipe_run drains on GPU */
+					__atomic_store_n(&nv->own_ready_l, (uint32_t)pend_tex[0], __ATOMIC_SEQ_CST);
 				} else {
 					nv->ready_tex[0] = pend_tex[0];
 					nv->ready_tex[1] = pend_tex[1];
 					nv->ready_w = pend_w;
 					nv->ready_h = pend_h;
 					nv->ready_valid = 1;
+					__atomic_store_n(&nv->own_ready_l, (uint32_t)nv->ready_tex[0], __ATOMIC_SEQ_CST);
 				}
 				have_pend = 0;
+				__atomic_store_n(&nv->own_pend_l, 0u, __ATOMIC_SEQ_CST);
 			}
 		}
 
@@ -3072,6 +3090,8 @@ static void *nv3d_present_thread(void *arg)
 			nv->front_h = nv->ready_h;
 			nv->front_valid = 1;
 			nv->ready_valid = 0;
+			__atomic_store_n(&nv->own_front_l, (uint32_t)nv->front_tex[0], __ATOMIC_SEQ_CST);
+			__atomic_store_n(&nv->own_ready_l, 0u, __ATOMIC_SEQ_CST);
 		}
 
 		int cprobe_on = __atomic_load_n(&nv->cprobe_enabled, __ATOMIC_ACQUIRE);
@@ -3106,7 +3126,7 @@ static void *nv3d_present_thread(void *arg)
 			glClear(GL_COLOR_BUFFER_BIT);
 		}
 
-		if (glGetError() != GL_NO_ERROR) {
+		if (!nv->pres_no_err && ((slot_k & 63LL) == 0) && glGetError() != GL_NO_ERROR) {
 			pthread_mutex_lock(&nv->pres_mtx);
 			nv->pres_gl_errs++;
 			pthread_mutex_unlock(&nv->pres_mtx);
@@ -3194,7 +3214,11 @@ nv3d_ctx *nv3d_open(const char *fw_path)
 	pthread_condattr_destroy(&cv_attr);
 	pthread_mutex_init(&nv->pres_mtx, NULL);
 	pthread_mutex_init(&nv->pair_mtx, NULL);
-	pthread_cond_init(&nv->pair_cv, NULL);
+	pthread_condattr_t pair_attr;
+	pthread_condattr_init(&pair_attr);
+	pthread_condattr_setclock(&pair_attr, CLOCK_MONOTONIC);
+	pthread_cond_init(&nv->pair_cv, &pair_attr);
+	pthread_condattr_destroy(&pair_attr);
 	pthread_mutex_init(&nv->dav2_mtx, NULL);
 	pthread_cond_init(&nv->dav2_cv, NULL);
 	nv->req_seq = NV3D_SEQ_ALT;
@@ -3641,12 +3665,17 @@ int nv3d_presenter_attach(nv3d_ctx *nv)
 	nv->egl_dummy_surf = dummy;
 	nv->egl_game_ctx = game_ctx;
 	nv->egl_pres_ctx = pres_ctx;
+	nv->pres_no_err = want_no_err;
 	nv->pres_stop = 0;
 	nv->pres_shader_ok = 0;
 	nv->front_valid = 0;
 	nv->ready_valid = 0;
 	nv->pub_gen = 0;
 	nv->pub_fence = NULL;
+	__atomic_store_n(&nv->own_front_l, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&nv->own_ready_l, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&nv->own_pend_l,  0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&nv->own_pub_l,   0u, __ATOMIC_RELEASE);
 	nv->fb_paced_hz = 0.0;
 	nv->fb_ok = nv3d_fb_setup(nv);
 	pthread_mutex_lock(&nv->mtx);
@@ -3681,6 +3710,7 @@ void nv3d_presenter_publish(nv3d_ctx *nv, uint32_t tex_l, uint32_t tex_r, int w,
 	}
 	nv->pub_tex[0] = tex_l;
 	nv->pub_tex[1] = tex_r;
+	__atomic_store_n(&nv->own_pub_l, tex_l, __ATOMIC_SEQ_CST);
 	nv->pub_depth_tex = 0;
 	nv->pub_is_dibr = 0;
 	nv->pub_w = w;
@@ -3709,6 +3739,7 @@ void nv3d_presenter_publish_dibr(nv3d_ctx *nv, uint32_t tex_color, uint32_t tex_
 	}
 	nv->pub_tex[0]    = tex_color;
 	nv->pub_tex[1]    = tex_color;
+	__atomic_store_n(&nv->own_pub_l, tex_color, __ATOMIC_SEQ_CST);
 	nv->pub_depth_tex = tex_depth;
 	nv->pub_is_dibr   = 1;
 	nv->pub_m00       = m00;
@@ -3814,7 +3845,36 @@ void nv3d_presenter_detach(nv3d_ctx *nv)
 	nv->pres_attached = 0;
 	nv->front_valid = 0;
 	nv->ready_valid = 0;
+	__atomic_store_n(&nv->own_front_l, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&nv->own_ready_l, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&nv->own_pend_l,  0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&nv->own_pub_l,   0u, __ATOMIC_RELEASE);
 	fprintf(stderr, "[nv3d_mc] DECOUPLED EGL PRESENT THREAD DETACHED (winSurf restored to gameCtx)\n");
+}
+
+/* Lock-free Pigeonhole 5-slot zero-aliasing ring allocator:
+ * pres_ctx owns at most 4 distinct L-tex IDs (front, ready, pend, pub), so with nslots >= 5
+ * at least one slot is mathematically guaranteed unowned with zero locks and zero stalls. */
+int nv3d_presenter_pick_free_slot(nv3d_ctx *nv, const int32_t *gl_l, int nslots, int start_slot)
+{
+	if (!gl_l || nslots <= 0) return 0;
+	int base = ((start_slot % nslots) + nslots) % nslots;
+	if (!nv || !nv->pres_attached) return base;
+	/* Forward pipeline order (pub -> pend -> ready -> front) paired with SEQ_CST
+	 * destination-before-source handoff stores makes every active stage strictly
+	 * linearizable without locks: a texture advancing u->p->r->f can never slip past. */
+	uint32_t u = __atomic_load_n(&nv->own_pub_l,   __ATOMIC_SEQ_CST);
+	uint32_t p = __atomic_load_n(&nv->own_pend_l,  __ATOMIC_SEQ_CST);
+	uint32_t r = __atomic_load_n(&nv->own_ready_l, __ATOMIC_SEQ_CST);
+	uint32_t f = __atomic_load_n(&nv->own_front_l, __ATOMIC_SEQ_CST);
+	for (int i = 0; i < nslots; i++) {
+		int s = (base + i) % nslots;
+		uint32_t t = (uint32_t)gl_l[s];
+		if (!t) continue;
+		int busy = ((t == f) | (t == r) | (t == p) | (t == u));
+		if (!busy) return s;
+	}
+	return base;
 }
 
 int nv3d_configure(nv3d_ctx *nv, double disp_hz, int seq, double emit_override_hz,
@@ -4188,7 +4248,7 @@ void nv3d_wait_pair_boundary(nv3d_ctx *nv, int pair_div)
 		target = cur + (uint64_t)pair_div;
 	}
 	struct timespec wt;
-	clock_gettime(CLOCK_REALTIME, &wt);
+	clock_gettime(CLOCK_MONOTONIC, &wt);
 	int64_t wait_ns = (int64_t)pair_div * 25000000LL + 25000000LL;
 	wt.tv_sec += (time_t)(wait_ns / 1000000000LL);
 	wt.tv_nsec += (long)(wait_ns % 1000000000LL);
@@ -4452,6 +4512,19 @@ JNIEXPORT void JNICALL Java_io_github_lasimeri_nv3dvision_NativeEmitter_nColorPr
 	if (jout && (*env)->GetArrayLength(env, jout) >= 12) {
 		(*env)->SetDoubleArrayRegion(env, jout, 0, 12, tmp);
 	}
+}
+
+JNIEXPORT jint JNICALL Java_io_github_lasimeri_nv3dvision_NativeEmitter_nPickFreeSlot(
+	JNIEnv *env, jclass cls, jlong ptr, jintArray jglL, jint startSlot)
+{
+	(void)cls;
+	if (!jglL) return 0;
+	jsize n = (*env)->GetArrayLength(env, jglL);
+	if (n <= 0) return 0;
+	if (n > 16) n = 16;
+	jint tmp[16];
+	(*env)->GetIntArrayRegion(env, jglL, 0, n, tmp);
+	return (jint)nv3d_presenter_pick_free_slot((nv3d_ctx *)(intptr_t)ptr, (const int32_t *)tmp, (int)n, (int)startSlot);
 }
 
 JNIEXPORT jlong JNICALL Java_io_github_lasimeri_nv3dvision_NativeEmitter_nMonoNs(

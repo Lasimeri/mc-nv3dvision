@@ -9,7 +9,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Persistent configuration for NVIDIA 3D Vision 2 (P854 + P1431) in Minecraft 26.3 (v4.7.4).
+ * Persistent configuration for NVIDIA 3D Vision 2 (P854 + P1431) in Minecraft 26.3 (v4.8.0).
  * Since v4.7.0 the display is the master clock: vrrSyncHz = 0 presents one frame per compositor
  * cycle at the panel's own rate and phase is counted from the measured display instant of the
  * eye's frame. A vrrSyncHz of 30..180 paces commits on the CPU clock instead; the compositor then
@@ -31,7 +31,7 @@ public final class StereoConfig {
     private static final Logger LOG = LoggerFactory.getLogger("nv3dvision");
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
 
-    public int schemaVersion = 17;
+    public int schemaVersion = 18;
     public boolean enabled = true;
     public double targetGameFps = 24.0;              /* 143.99 Hz mode: 72 Hz/eye pairs / 24 FPS = exact 3:1 (6 refreshes per game frame) */
     public int seqMode = NativeEmitter.SEQ_ALT;
@@ -209,6 +209,17 @@ public final class StereoConfig {
                         cfg.targetGameFps = 24.0;
                         cfg.vrrSyncHz = 0.0;
                         cfg.schemaVersion = 17;
+                        migrated = true;
+                    }
+                    if (cfg.schemaVersion < 18) {
+                        /* v4.8.0: On display-locked 144 Hz (6945 us/eye), a leftover shutterUs > 2200 us
+                         * from older 90/48 Hz profiles (e.g. 4050 us at phase 5600 us) spills +2.7 ms (39%)
+                         * into the opposite eye's scanout. Clamp once to clean 1200 us ([5600..6800] us);
+                         * colMode, swapEyes, fps, phaseUs, ipd, conv remain untouched. */
+                        if (cfg.vrrSyncHz < 30.0 && cfg.shutterUs > 2200.0) {
+                            cfg.shutterUs = 1200.0;
+                        }
+                        cfg.schemaVersion = 18;
                         migrated = true;
                     }
                     cfg.clamp();

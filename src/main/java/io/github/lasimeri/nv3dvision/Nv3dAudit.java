@@ -17,11 +17,12 @@ public final class Nv3dAudit implements PreLaunchEntrypoint {
     private static final String[] TARGETS = {
         "net.minecraft.client.Minecraft",
         "com.mojang.renderpearl.backend.opengl.GlSurface",
+        "com.mojang.renderpearl.backend.opengl.GlCommandEncoder",
         "net.minecraft.client.Camera",
         "net.minecraft.client.renderer.GameRenderer",
         "net.minecraft.client.gui.Hud"
     };
-    private static final int[] WANT_HANDLERS = { 5, 3, 3, 1, 3 };
+    private static final int[] WANT_HANDLERS = { 5, 3, 4, 3, 1, 3 };
 
     @Override
     public void onPreLaunch() {

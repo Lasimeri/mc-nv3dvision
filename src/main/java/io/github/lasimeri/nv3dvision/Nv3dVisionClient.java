@@ -20,7 +20,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Fabric 26.3 client initializer for NVIDIA 3D Vision 2 (v4.7.5).
+ * Fabric 26.3 client initializer for NVIDIA 3D Vision 2 (v4.8.0).
  * Wires VRR-locked 3D sync, Col-Shut1px, NVIDIA Developer Guide stereo controls, and /stereo3d commands.
  */
 public final class Nv3dVisionClient implements ClientModInitializer {
@@ -73,7 +73,7 @@ public final class Nv3dVisionClient implements ClientModInitializer {
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
                 registerCommands(dispatcher));
 
-        LOG.info("[nv3dvision] Initialized v4.7.5 (display-locked, zero auto mode/profile switching, 8 output modes incl. Row-Shut1px/2px & Check-1px/2px, async PBO+SWAR GPU colorprobe | Dual, DIBR-Z, DIBR-DAv2 & Full-SBS)");
+        LOG.info("[nv3dvision] Initialized v4.8.0 (GPU timeslice glFlush preemption slicer, 5-slot Pigeonhole ring, CLOCK_MONOTONIC lockstep, shutter overlap guard, 8 output modes, async PBO+SWAR colorprobe)");
     }
 
     private static void onClientTick(Minecraft mc) {
@@ -559,8 +559,10 @@ public final class Nv3dVisionClient implements ClientModInitializer {
                 cfg.renderMode == NativeEmitter.RENDER_DIBR_DAV2
                         ? (eng.statDav2Ready() ? String.format(",DAv2=%.1fms", eng.statDav2Ms()) : ",DAv2=fallback-Z")
                         : "");
+        double ovlpUs = eng.shutterOverlapUs();
+        String ovlpStr = ovlpUs > 50.0 ? String.format(" [!OVLP +%.1fms!]", ovlpUs * 1e-3) : "";
         src.sendFeedback(Component.literal(String.format(
-                "[NV3D v4.7.5] %s [%s] (%s | %s xt=%.0f%%) | Game %.2f/%.0f FPS | Pres %.2f Hz (max %.1fms) | PLL %.2f Hz | IR %.2f Hz (%.2f/e) [%s%s%s] | USB %.1fus (sent %.0f err %.0f rea %.0f jit %.1fus) | Sep=%.2f%% IPD=%.3f Conv=%.1f Ph=%.0f Sh=%.0f %s 3DX=%s Hand3D=%s | Display %.3f Hz (measured%s) jitter %.0fus commit->display %.1fms steps %.0f discarded %.0f",
+                "[NV3D v4.8.0] %s [%s] (%s | %s xt=%.0f%%) | Game %.2f/%.0f FPS | Pres %.2f Hz (max %.1fms) | PLL %.2f Hz | IR %.2f Hz (%.2f/e) [%s%s%s] | USB %.1fus (sent %.0f err %.0f rea %.0f jit %.1fus) | Sep=%.2f%% IPD=%.3f Conv=%.1f Ph=%.0f Sh=%.0f%s %s 3DX=%s Hand3D=%s | Display %.3f Hz (measured%s) jitter %.0fus commit->display %.1fms steps %.0f discarded %.0f",
                 cfg.enabled ? (eng.isDecoupledAttached() ? "DECOUPLED" : "FALLBACK") : "OFF",
                 eng.vrrBadge(),
                 cfg.colModeName(), dibrInfo, cfg.xtalk * 100.0f,
@@ -571,7 +573,7 @@ public final class Nv3dVisionClient implements ClientModInitializer {
                 eng.statHarmonic() ? "" : " NON-HARM!",
                 eng.statUsbUs(), eng.statSent(), eng.statErrs(), eng.statReacquires(), eng.statJitterUs(),
                 eng.effectiveInfParallaxPct(), cfg.ipdBlocks, cfg.convergenceBlocks,
-                cfg.phaseUs, eng.statEffShutterUs(),
+                cfg.phaseUs, eng.statEffShutterUs(), ovlpStr,
                 cfg.swapEyes ? "R/L" : "L/R",
                 cfg.crosshair3d ? "ON" : "OFF",
                 cfg.handStereo ? "ON" : "OFF",
